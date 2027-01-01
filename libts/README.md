@@ -1,7 +1,8 @@
 # libts — univariate time series in pure C
 
 ACF/PACF, AR/ARMA estimation, GARCH(1,1), Kalman filter state-space
-models (local level / local linear trend), ADF unit-root test,
+models (local level / local linear trend, plus a robust Student-t-
+observation variant), ADF unit-root test,
 Gaussian / Student-t hidden Markov models, and
 forecasts with prediction intervals. Pure C, depends only on libm (plus optional OpenMP for the bootstrap; `OPENMP=0` removes it).
 Part of the `c-ml-bayes` portfolio; sibling libraries cover Bayesian
@@ -21,6 +22,7 @@ make test   # C simulation suite + Python binding tests (fixed seeds)
 | ARMA(p,q) | `ts_arma_css`, `ts_arma_css_value` | conditional least squares, hand-written Nelder–Mead, multi-start, root-modulus penalty for stationarity/invertibility |
 | GARCH(1,1) | `ts_garch_fit`, `ts_garch_loglik`, `ts_garch_forecast_var` | Gaussian (Q)MLE, Nelder–Mead on transformed parameters enforcing ω>0, α,β>0, α+β<1 |
 | Kalman | `ts_kalman_filter`, `ts_kalman_smooth`, `ts_kalman_fit`, `ts_kalman_forecast` | local level & local linear trend, RTS smoother, MLE of variances over log-parameters, diffuse-style init (κ=1e7) |
+| Robust Kalman | `ts_kalman_robust_filter`, `ts_kalman_robust_smooth`, `ts_kalman_robust_fit` | Student-t observation error via scale-mixture variational/ECM approximation; per-observation outlier weights; causal filter + batch smoother; ECM variance (and optional nu) estimation |
 | ADF | `ts_adf` | regression with none/constant/trend, AIC lag selection up to Schwert's rule, MacKinnon-style critical values (approximate, see below) |
 | Forecast | `ts_ar_forecast`, `ts_arma_forecast`, `ts_kalman_forecast`, `ts_forecast_interval` | psi-weight forecast-error variances; Gaussian intervals |
 | HMM | `ts_hmm_fit`, `ts_hmm_loglik`, `ts_hmm_viterbi` | Gaussian / Student-t (fixed nu) emissions, log-space forward-backward (filtered + smoothed), Viterbi, Baum-Welch EM multi-restart, states sorted by variance |
@@ -83,7 +85,8 @@ Compile with `gcc -O3 -Iinclude example.c libts.a -lm`.
 
 `python/libts.py` is a ctypes binding covering the full public API
 (ACF/PACF, AR Yule-Walker/OLS, ARMA CSS, GARCH fit/loglik/forecast,
-Kalman filter/smoother/fit/forecast, ADF, forecast intervals, block
+Kalman filter/smoother/fit/forecast, robust Kalman
+filter/smoother/fit, ADF, forecast intervals, block
 bootstrap, HMM fit/loglik/Viterbi, OLS, simulation RNG). Requires NumPy; inputs/outputs are
 NumPy arrays and fitted models are plain dicts that can be passed
 back to the forecast functions (hand-built dicts work too). Build the
@@ -104,6 +107,8 @@ ll, sigma2 = libts.garch_loglik(returns, g["mean"], g["omega"],
 
 a = libts.adf(y)                               # dict(stat, crit=[1%,5%,10%], ...)
 km = libts.kalman_fit(y, trend=False)          # local level; trend=True for LLT
+rk = libts.kalman_robust_fit(y, nu=5.0)        # t-observation; rk["weights"] = outlier weights
+rf = libts.kalman_robust_filter(y, rk)         # causal; spikes get weights << 1
 sm = libts.kalman_smooth(y, km)                # dict(a_smooth, p_smooth)
 h = libts.hmm_fit(returns, 2)          # dict(pi, trans, mean, var, trace, ...)
 ll, filt, smooth = libts.hmm_loglik(returns, h, filtered=True, smoothed=True)
@@ -178,6 +183,23 @@ large, so this is a magnitude check, not a 4-core scaling claim.
   Filtered probabilities are the real-time object; smoothed /
   Viterbi use the full sample and must not drive decisions dated
   inside the sample (lookahead).
+- **Robust Kalman is an approximation, not the exact posterior.**
+  The Student-t observation model has no closed-form posterior;
+  inference here is variational/ECM over the scale-mixture weights
+  (Gaussian filter/smoother at H_t = sigma_eps2/w_t alternating with
+  weight updates). State variances are Gaussian-conditional at the
+  final weights and understate true posterior uncertainty, more so
+  at small nu; the reported loglik is an innovation t-score for
+  comparison, not an exact marginal likelihood. ECM convergence is
+  linear and slow (~200 iterations at the test settings; parameters
+  stabilise well before the tolerance trips). sigma_eta2 is biased
+  somewhat low in simulation (0.026 vs true 0.040 at n=3000, nu=4)
+  -- the usual variational variance underestimation plus the weak
+  q identification. For the exact posterior use MCMC (libbayes
+  state-space). Only the observation error is t; state disturbances
+  stay Gaussian, so a genuine level jump is still partially treated
+  as an outlier if nu is small -- choose nu with that trade-off in
+  mind (4-7 typical). Estimated nu is weakly identified.
 - **Gaussian innovations in ARMA/GARCH/Kalman likelihoods.** GARCH is
   therefore Gaussian QMLE: point estimates are consistent under mild
   conditions, but standard errors (not provided) would need the robust
@@ -256,6 +278,16 @@ Simulation-based, all numbers from the test run, not asymptotics:
   force enumeration at n=12. With 2% gross outliers, Student-t
   (nu=4) scale^2=(0.185, 0.820) vs Gaussian var=(0.239, 4.881) --
   the t emission resists the variance inflation.
+- **Robust Kalman** (tests/test_kalman_robust.c): a 40-sigma spike
+  moves the filtered level by 0.109 vs 3.611 for the Gaussian filter
+  (weight 0.0033); the causal filter's prefix is bitwise unchanged
+  under truncation; on clean Gaussian data level MSE 0.282 vs
+  Gaussian 0.264 (nu=5, ~7% efficiency loss); nu=1e7 matches the
+  Gaussian filter to 4.9e-07. ECM recovery on t4 data (n=3000, true
+  eps2=0.49 scale^2, eta2=0.04): eps2=0.536, eta2=0.026 (biased
+  low, see limitations), estimated nu=5.1 from a start of 7 (true
+  4); Gaussian MLE on the same data inflates eps2 to 1.067.
+  Smoothed level MSE 0.088 robust vs 0.100 Gaussian.
 - **95% forecast-interval coverage**: AR(1) estimated, h=1: 0.951,
   h=5: 0.949 (2000 reps); Kalman local level h=3: 0.949 with true
   parameters (2000 reps), 0.943 with estimated parameters (300 reps).
@@ -274,11 +306,13 @@ src/acf.c                     ACF / PACF
 src/arma.c                    AR (YW/OLS), ARMA CSS, AR/ARMA forecast
 src/garch.c                   GARCH(1,1) MLE + variance forecast
 src/kalman.c                  filter / RTS smoother / MLE / forecast
+src/kalman_robust.c           Student-t observation robust Kalman (VB/ECM)
 src/adf.c                     ADF test
 src/bootstrap.c               moving block bootstrap (OpenMP)
 src/hmm.c                     HMM forward-backward / Viterbi / Baum-Welch
 tests/test_acf_arma.c
 tests/test_garch_kalman.c
+tests/test_kalman_robust.c
 tests/test_adf_forecast.c
 tests/test_bootstrap.c
 tests/test_hmm.c

@@ -6,7 +6,8 @@ GARCH(1,1) Gaussian MLE, Kalman local-level / local-linear-trend
 (filter, RTS smoother, variance MLE, forecast), ADF unit-root test,
 forecast intervals, the circular moving block bootstrap, and
 Gaussian / Student-t hidden Markov models (forward-backward,
-Viterbi, Baum-Welch EM).
+Viterbi, Baum-Welch EM), and the robust (Student-t observation)
+Kalman filter/smoother/ECM fit with per-observation outlier weights.
 Requires numpy.  Models are plain dicts (the C structs are fixed-size,
 nothing to free); a fitted dict can be passed back to the forecast
 functions, and a hand-built dict works too, e.g.
@@ -32,6 +33,7 @@ Quick start:
     lo, hi = libts.forecast_interval(mean, var, 0.95)
     g = libts.garch_fit(returns)         # dict(omega, alpha, beta, ...)
     a = libts.adf(y)                     # dict(stat, crit, ...)
+    rk = libts.kalman_robust_fit(y, nu=5.0)  # dict + outlier weights
     h = libts.hmm_fit(returns, 2)        # states sorted by variance
     ll, filt, smooth = libts.hmm_loglik(returns, h, filtered=True,
                                         smoothed=True)
@@ -112,6 +114,12 @@ class _KalmanModel(ctypes.Structure):
                 ("sigma_zeta2", _d), ("loglik", _d)]
 
 
+class _KalmanRobustModel(ctypes.Structure):
+    _fields_ = [("trend", _i), ("sigma_eps2", _d), ("sigma_eta2", _d),
+                ("sigma_zeta2", _d), ("nu", _d), ("loglik", _d),
+                ("iterations", _i), ("converged", _i)]
+
+
 class _AdfResult(ctypes.Structure):
     _fields_ = [("stat", _d), ("gamma", _d), ("crit", _d * 3),
                 ("pvalue_approx", _d), ("lags", _i), ("nobs", _i),
@@ -164,6 +172,17 @@ _SIGNATURES = {
     "ts_kalman_fit": ([_dp, _i, _i, ctypes.POINTER(_KalmanModel)], _i),
     "ts_kalman_forecast": ([_dp, _i, ctypes.POINTER(_KalmanModel), _i,
                             _dp, _dp], _i),
+    "ts_kalman_robust_filter": ([_dp, _i,
+                                 ctypes.POINTER(_KalmanRobustModel),
+                                 _dp, _dp, _dp, _dp], _i),
+    "ts_kalman_robust_smooth": ([_dp, _i,
+                                 ctypes.POINTER(_KalmanRobustModel),
+                                 _i, _d, _dp, _dp, _dp,
+                                 ctypes.POINTER(_i),
+                                 ctypes.POINTER(_i)], _i),
+    "ts_kalman_robust_fit": ([_dp, _i, _i, _d, _i, _i, _d,
+                              ctypes.POINTER(_KalmanRobustModel),
+                              _dp], _i),
     "ts_adf": ([_dp, _i, _i, _i, ctypes.POINTER(_AdfResult)], _i),
     "ts_forecast_interval": ([_dp, _dp, _i, _d, _dp, _dp], _i),
     "ts_hmm_loglik": ([_dp, _i, ctypes.POINTER(_HmmModel),
@@ -536,6 +555,98 @@ def kalman_forecast(y, model=None, h=1, trend=False, sigma_eps2=None,
                                    _ptr(var_out)),
            "ts_kalman_forecast")
     return mean_out, var_out
+
+
+# ---------------- robust Kalman (Student-t observation) ----------------
+def _kalman_robust_dict(m):
+    return {"trend": m.trend, "sigma_eps2": m.sigma_eps2,
+            "sigma_eta2": m.sigma_eta2, "sigma_zeta2": m.sigma_zeta2,
+            "nu": m.nu, "loglik": m.loglik,
+            "iterations": m.iterations, "converged": bool(m.converged)}
+
+
+def _kalman_robust_struct(model=None, trend=False, sigma_eps2=None,
+                          sigma_eta2=None, sigma_zeta2=None, nu=None):
+    m = _KalmanRobustModel()
+    src = model or {}
+    m.trend = int(src.get("trend", 1 if trend else 0))
+    m.sigma_eps2 = float(sigma_eps2 if sigma_eps2 is not None
+                         else src["sigma_eps2"])
+    m.sigma_eta2 = float(sigma_eta2 if sigma_eta2 is not None
+                         else src["sigma_eta2"])
+    m.sigma_zeta2 = float(sigma_zeta2 if sigma_zeta2 is not None
+                          else src.get("sigma_zeta2", 0.0))
+    m.nu = float(nu if nu is not None else src.get("nu", 5.0))
+    m.loglik = float(src.get("loglik", 0.0))
+    m.iterations = int(src.get("iterations", 0))
+    m.converged = int(src.get("converged", 0))
+    return m
+
+
+def kalman_robust_fit(y, trend=False, nu=5.0, estimate_nu=False,
+                      max_iter=0, tol=0.0):
+    """ECM estimation for the Student-t-observation local level /
+    local linear trend model (variational scale-mixture
+    approximation, not the exact posterior -- see ts.h).
+    sigma_eps2 is the t scale^2 (Var = sigma_eps2*nu/(nu-2)).
+    nu is caller-fixed unless estimate_nu=True (then nu is the
+    start; estimated nu is weakly identified, treat as indicative).
+    Returns model dict plus "weights": per-observation outlier
+    weights in (0, ~1], small = downweighted."""
+    a = _arr(y)
+    m = _KalmanRobustModel()
+    w = np.empty(a.size)
+    _check(_lib.ts_kalman_robust_fit(
+        _ptr(a), a.size, int(bool(trend)), float(nu),
+        int(bool(estimate_nu)), int(max_iter), float(tol),
+        ctypes.byref(m), _ptr(w)), "ts_kalman_robust_fit")
+    d = _kalman_robust_dict(m)
+    d["weights"] = w
+    return d
+
+
+def kalman_robust_filter(y, model=None, trend=False, sigma_eps2=None,
+                         sigma_eta2=None, sigma_zeta2=None, nu=None):
+    """Causal robust filter (weight fixed-point per t, no
+    lookahead).  Returns dict(a_filt (n,m), p_filt (n,m), weights,
+    innov).  Outliers get weights << 1 and barely move the state."""
+    a = _arr(y)
+    m = _kalman_robust_struct(model, trend, sigma_eps2, sigma_eta2,
+                              sigma_zeta2, nu)
+    n, dim = a.size, 2 if m.trend else 1
+    a_filt = np.empty((n, dim))
+    p_filt = np.empty((n, dim))
+    w, innov = np.empty(n), np.empty(n)
+    _check(_lib.ts_kalman_robust_filter(
+        _ptr(a), n, ctypes.byref(m), _ptr(a_filt), _ptr(p_filt),
+        _ptr(w), _ptr(innov)), "ts_kalman_robust_filter")
+    return {"a_filt": a_filt, "p_filt": p_filt, "weights": w,
+            "innov": innov}
+
+
+def kalman_robust_smooth(y, model=None, trend=False, sigma_eps2=None,
+                         sigma_eta2=None, sigma_zeta2=None, nu=None,
+                         max_iter=0, tol=0.0):
+    """Batch variational robust smoother (uses future data -- not a
+    real-time signal).  Returns dict(a_smooth (n,m), p_smooth (n,m),
+    weights, iterations, converged).  State variances are
+    Gaussian-conditional at the final weights and understate true
+    posterior uncertainty somewhat."""
+    a = _arr(y)
+    m = _kalman_robust_struct(model, trend, sigma_eps2, sigma_eta2,
+                              sigma_zeta2, nu)
+    n, dim = a.size, 2 if m.trend else 1
+    a_smooth = np.empty((n, dim))
+    p_smooth = np.empty((n, dim))
+    w = np.empty(n)
+    iters, conv = _i(), _i()
+    _check(_lib.ts_kalman_robust_smooth(
+        _ptr(a), n, ctypes.byref(m), int(max_iter), float(tol),
+        _ptr(a_smooth), _ptr(p_smooth), _ptr(w),
+        ctypes.byref(iters), ctypes.byref(conv)),
+        "ts_kalman_robust_smooth")
+    return {"a_smooth": a_smooth, "p_smooth": p_smooth, "weights": w,
+            "iterations": iters.value, "converged": bool(conv.value)}
 
 
 # ---------------- ADF / intervals / bootstrap ----------------

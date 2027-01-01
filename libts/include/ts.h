@@ -205,6 +205,77 @@ int ts_kalman_fit(const double *y, int n, int trend, ts_kalman_model *out);
 int ts_kalman_forecast(const double *y, int n, const ts_kalman_model *m,
                        int h, double *mean_out, double *var_out);
 
+/* ---------------- robust Kalman (Student-t observation) ----------------
+ * Same local level / local linear trend state equation (Gaussian
+ * state disturbances), but the observation error is Student-t:
+ *   y_t = mu_t + eps_t,  eps_t ~ t_nu(0, sigma_eps)  (scale sigma_eps,
+ *   so Var(eps) = sigma_eps2 * nu/(nu-2) for nu > 2).
+ * Via the scale-mixture representation eps_t | w_t ~ N(0, sigma_eps2/w_t),
+ * w_t ~ Gamma(nu/2, nu/2), inference is a variational / ECM
+ * approximation: iterate between a Gaussian Kalman filter/smoother
+ * with per-observation variance sigma_eps2/w_t and the weight update
+ *   w_t = (nu+1) / (nu + E[(y_t-mu_t)^2]/sigma_eps2).
+ * A gross outlier gets w_t << 1, so it barely moves the state --
+ * that is the point (sensor spikes / fat-tailed returns should not
+ * drag the level). This is NOT the exact posterior (the exact
+ * t state-space posterior has no closed form; for that use MCMC,
+ * e.g. libbayes state-space). Reported state variances are the
+ * Gaussian-conditional ones at the final weights and understate
+ * true posterior uncertainty somewhat, especially at small nu.
+ * nu is caller-fixed in filter/smooth (4..7 is typical; nu -> inf
+ * recovers the Gaussian filter exactly, w_t -> 1). The fit can
+ * optionally estimate nu by the ECM digamma equation, capped to
+ * [2.1, 200]; nu is weakly identified in moderate samples, so treat
+ * an estimated nu as indicative, not precise. */
+typedef struct {
+    int trend;                   /* 0 = local level, 1 = local linear trend */
+    double sigma_eps2;           /* t observation scale^2 */
+    double sigma_eta2;           /* level disturbance variance */
+    double sigma_zeta2;          /* slope disturbance variance (trend only) */
+    double nu;                   /* Student-t degrees of freedom */
+    double loglik;               /* approx: sum of t log-densities of the
+                                    one-step innovations at scale
+                                    sqrt(F_t) -- a comparison score,
+                                    not an exact marginal likelihood */
+    int iterations;              /* filled by smooth / fit */
+    int converged;
+} ts_kalman_robust_model;
+
+/* Causal robust filter: at each t the weight is iterated to a fixed
+ * point using only y_1..t (no lookahead; truncating the series
+ * leaves the prefix unchanged). Outputs (any may be NULL):
+ * a_filt n x m, p_filt n x m (diagonal), weights n (w_t in (0, ~1];
+ * small = downweighted outlier), innov n (y_t - predicted level). */
+int ts_kalman_robust_filter(const double *y, int n,
+                            const ts_kalman_robust_model *m,
+                            double *a_filt, double *p_filt,
+                            double *weights, double *innov);
+
+/* Batch variational smoother: weights and RTS smoother iterated
+ * jointly over the full sample (uses future data -- not a real-time
+ * signal). max_iter <= 0 means 100; tol <= 0 means 1e-10 on the max
+ * weight change. a_smooth / p_smooth n x m, weights n (any NULL).
+ * *iters_out / *converged_out may be NULL. */
+int ts_kalman_robust_smooth(const double *y, int n,
+                            const ts_kalman_robust_model *m,
+                            int max_iter, double tol,
+                            double *a_smooth, double *p_smooth,
+                            double *weights,
+                            int *iters_out, int *converged_out);
+
+/* ECM estimation of sigma_eps2 / sigma_eta2 (/ sigma_zeta2) from
+ * smoothed moments at the current weights, optionally nu too
+ * (estimate_nu != 0; nu argument is then the starting value).
+ * Initial variances come from a MAD of first differences, so gross
+ * outliers do not poison the start the way a Gaussian MLE start
+ * would. weights_out (may be NULL) gets the final outlier weights.
+ * Same weak-identification caveat as ts_kalman_fit: mainly the
+ * signal/noise ratio is pinned down. */
+int ts_kalman_robust_fit(const double *y, int n, int trend, double nu,
+                         int estimate_nu, int max_iter, double tol,
+                         ts_kalman_robust_model *out,
+                         double *weights_out);
+
 /* ---------------- ADF unit-root test ---------------- */
 enum { TS_ADF_NONE = 0, TS_ADF_CONST = 1, TS_ADF_TREND = 2 };
 

@@ -22,7 +22,8 @@ set(LIBTS_SOURCES
   src/kalman.c
   src/adf.c
   src/bootstrap.c
-  src/hmm.c)
+  src/hmm.c
+  src/kalman_robust.c)
 
 # Object library so static and shared share one compile (with PIC,
 # like the Makefile objects).
@@ -90,6 +91,10 @@ if(CML_BUILD_TESTS)
   target_link_libraries(libts_test_hmm PRIVATE ts)
   set_target_properties(libts_test_hmm PROPERTIES OUTPUT_NAME test_hmm)
   add_test(NAME libts_test_hmm COMMAND libts_test_hmm)
+  add_executable(libts_test_kalman_robust tests/test_kalman_robust.c)
+  target_link_libraries(libts_test_kalman_robust PRIVATE ts)
+  set_target_properties(libts_test_kalman_robust PROPERTIES OUTPUT_NAME test_kalman_robust)
+  add_test(NAME libts_test_kalman_robust COMMAND libts_test_kalman_robust)
   # Python binding test (needs NumPy; skipped if no interpreter).
   # The binding searches ../, ../build and ../../build/libts for the
   # shared library, so both standalone and top-level builds work.

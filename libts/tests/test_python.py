@@ -186,6 +186,41 @@ h_t = ts.hmm_fit(y_h, 2, emission="student_t", nu=4.0, seed=7)
 check("HMM student-t fit runs", np.isfinite(h_t["loglik"])
       and abs(h_t["mean"][1] - 3) < 0.3)
 
+# --- robust Kalman (Student-t observation) ---
+rng_r = np.random.default_rng(99)
+n_r = 2000
+mu_r = np.cumsum(rng_r.normal(scale=0.2, size=n_r))
+y_r = mu_r + 0.7 * rng_r.standard_t(4, size=n_r)
+rk = ts.kalman_robust_fit(y_r, nu=4.0)
+print(f"  robust Kalman eps2={rk['sigma_eps2']:.3f} eta2={rk['sigma_eta2']:.3f} iters={rk['iterations']}")
+check("robust Kalman eps2 recovery", abs(rk["sigma_eps2"] - 0.49) < 0.18)
+check("robust Kalman eta2 recovery", 0.015 < rk["sigma_eta2"] < 0.09)
+check("robust weights in (0, ~1]", np.all(rk["weights"] > 0) and np.max(rk["weights"]) < 1.5)
+rk_nu = ts.kalman_robust_fit(y_r, nu=7.0, estimate_nu=True)
+print(f"  robust Kalman estimated nu={rk_nu['nu']:.2f} (true 4)")
+check("robust Kalman nu recovery", 2.5 < rk_nu["nu"] < 9.0)
+# spike resistance + causality
+y_sp = y_r.copy(); y_sp[1000] += 20.0
+rf = ts.kalman_robust_filter(y_sp, rk)
+gf = ts.kalman_filter(y_sp, sigma_eps2=rk["sigma_eps2"], sigma_eta2=rk["sigma_eta2"])
+err_r = abs(rf["a_filt"][1000, 0] - mu_r[1000])
+err_g = abs(gf["a_filt"][1000, 0] - mu_r[1000])
+print(f"  spike err robust={err_r:.3f} Gaussian={err_g:.3f} w={rf['weights'][1000]:.4f}")
+check("robust spike barely moves level", err_r < 0.3 * err_g and rf["weights"][1000] < 0.05)
+rf_pre = ts.kalman_robust_filter(y_sp[:1200], rk)
+check("robust filter causal", np.max(np.abs(rf_pre["a_filt"] - rf["a_filt"][:1200])) == 0.0)
+rs = ts.kalman_robust_smooth(y_r, rk)
+mse_rs = float(np.mean((rs["a_smooth"][:, 0] - mu_r) ** 2))
+gs = ts.kalman_smooth(y_r, ts.kalman_fit(y_r))
+mse_gs = float(np.mean((gs["a_smooth"][:, 0] - mu_r) ** 2))
+print(f"  smoothed MSE robust={mse_rs:.4f} Gaussian={mse_gs:.4f}")
+check("robust smoother beats Gaussian on t data", mse_rs < mse_gs)
+# nu -> inf degenerates to Gaussian
+rf_inf = ts.kalman_robust_filter(y_r, sigma_eps2=0.49, sigma_eta2=0.04, nu=1e7)
+gf2 = ts.kalman_filter(y_r, sigma_eps2=0.49, sigma_eta2=0.04)
+check("robust nu->inf == Gaussian",
+      np.max(np.abs(rf_inf["a_filt"] - gf2["a_filt"])) < 1e-4)
+
 # --- error paths ---
 try:
     ts.ols(np.ones((3, 2)), [1.0, 2.0]); check("ols shape mismatch raises", False)
