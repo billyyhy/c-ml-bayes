@@ -1,0 +1,42 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      # CI runners are generic x86-64; -march=native can produce
+      # instructions the runner CPU may not have in later steps and
+      # makes builds non-reproducible. Override CFLAGS (keeping
+      # -Iinclude, which the Makefiles bake into CFLAGS).
+      CFLAGS: -O2 -Wall -Wextra -Iinclude
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Python test dependency
+        run: python3 -m pip install --quiet numpy
+
+      # Order matters: libml's Python tests load libbayes.so,
+      # which libbayes' make test builds.
+      - name: libbayes
+        run: make -C libbayes test CFLAGS="$CFLAGS"
+
+      - name: libquant
+        run: make -C libquant test CFLAGS="$CFLAGS"
+
+      - name: librl
+        run: make -C librl test CFLAGS="$CFLAGS"
+
+      - name: libts
+        run: make -C libts test CFLAGS="$CFLAGS"
+
+      - name: libstats
+        run: make -C libstats test CFLAGS="$CFLAGS"
+
+      - name: libml
+        run: make -C libml test CFLAGS="$CFLAGS"
