@@ -721,3 +721,122 @@ def tearsheet(result, path, periods_per_year=252, rolling_window=63,
     if rc != 0:
         raise ValueError(f"tearsheet failed (rc={rc})")
     return str(path)
+
+
+# ---------- Fourier pricing (COS / Carr-Madan / Lewis) ----------
+class _FourierModel(ctypes.Structure):
+    _fields_ = [("type", _i)] + [(n, _d) for n in (
+        "sigma", "v0", "kappa", "theta", "xi", "rho",
+        "lambda_", "mu_j", "sigma_j", "vg_nu", "vg_theta")]
+
+
+class _FourierGreeks(ctypes.Structure):
+    _fields_ = [(n, _d) for n in ("price", "delta", "gamma")]
+
+
+_HAS_FOURIER = hasattr(_lib, "quant_cos_price")
+if _HAS_FOURIER:
+    _lib.quant_cf_log_return.argtypes = [
+        ctypes.POINTER(_FourierModel), _d, _d, _d, _d, _d, _dp, _dp]
+    _lib.quant_cf_log_return.restype = _i
+    _lib.quant_cos_price.argtypes = [
+        ctypes.POINTER(_FourierModel), _d, _d, _d, _d, _d, _i, _i, _d]
+    _lib.quant_cos_price.restype = _d
+    _lib.quant_cos_greeks.argtypes = [
+        ctypes.POINTER(_FourierModel), _d, _d, _d, _d, _d, _i, _i, _d,
+        ctypes.POINTER(_FourierGreeks)]
+    _lib.quant_cos_greeks.restype = _i
+    _lib.quant_carr_madan_call_curve.argtypes = [
+        ctypes.POINTER(_FourierModel), _d, _d, _d, _d, _d, _i, _d, _dp, _dp]
+    _lib.quant_carr_madan_call_curve.restype = _i
+    _lib.quant_carr_madan_price.argtypes = [
+        ctypes.POINTER(_FourierModel), _d, _d, _d, _d, _d, _i, _d, _i, _d]
+    _lib.quant_carr_madan_price.restype = _d
+    _lib.quant_lewis_price.argtypes = [
+        ctypes.POINTER(_FourierModel), _d, _d, _d, _d, _d, _i, _d]
+    _lib.quant_lewis_price.restype = _d
+
+
+def fourier_model(kind, **params):
+    """Build a Fourier model dict for cos_price/carr_madan/lewis.
+
+    kind: "bs" (sigma), "heston" (v0,kappa,theta,xi,rho),
+    "merton" (sigma,lambda_,mu_j,sigma_j), "vg" (sigma,nu,theta).
+    """
+    kinds = {"bs": 0, "heston": 1, "merton": 2, "vg": 3}
+    if kind not in kinds:
+        raise ValueError(f"unknown model {kind!r}")
+    m = _FourierModel()
+    m.type = kinds[kind]
+    aliases = {"lambda": "lambda_", "nu": "vg_nu"}
+    if kind == "vg" and "theta" in params:
+        params = dict(params)
+        params["vg_theta"] = params.pop("theta")
+    for k, v in params.items():
+        setattr(m, aliases.get(k, k), float(v))
+    return m
+
+
+def _check_fourier():
+    if not _HAS_FOURIER:
+        raise RuntimeError("libquant.so built without Fourier module; rebuild")
+
+
+def cf_log_return(model, T, u, r=0.0, q=0.0):
+    """Characteristic function E[exp(i u ln(S_T/S))], u may be complex."""
+    _check_fourier()
+    re, im = _d(), _d()
+    rc = _lib.quant_cf_log_return(ctypes.byref(model), T, r, q,
+                                  complex(u).real, complex(u).imag,
+                                  ctypes.byref(re), ctypes.byref(im))
+    if rc != 0:
+        raise ValueError("invalid model/inputs for CF")
+    return complex(re.value, im.value)
+
+
+def cos_price(model, S, K, T, r=0.0, q=0.0, is_call=True, n_terms=256, L=10.0):
+    """COS method (Fang-Oosterlee) European price; recommended default."""
+    _check_fourier()
+    return _lib.quant_cos_price(ctypes.byref(model), S, K, T, r, q,
+                                int(is_call), int(n_terms), float(L))
+
+
+def cos_greeks(model, S, K, T, r=0.0, q=0.0, is_call=True, n_terms=256, L=10.0):
+    """COS price/delta/gamma as a dict."""
+    _check_fourier()
+    g = _FourierGreeks()
+    rc = _lib.quant_cos_greeks(ctypes.byref(model), S, K, T, r, q,
+                               int(is_call), int(n_terms), float(L),
+                               ctypes.byref(g))
+    if rc != 0:
+        raise ValueError("invalid model/inputs for COS greeks")
+    return {"price": g.price, "delta": g.delta, "gamma": g.gamma}
+
+
+def carr_madan_curve(model, S, T, r=0.0, q=0.0, alpha=1.5, n=16384, eta=0.25):
+    """Whole call curve in one FFT: returns (strikes, calls) arrays."""
+    _check_fourier()
+    strikes = np.empty(n, dtype=np.float64)
+    calls = np.empty(n, dtype=np.float64)
+    rc = _lib.quant_carr_madan_call_curve(
+        ctypes.byref(model), S, T, r, q, float(alpha), int(n), float(eta),
+        _ptr(strikes), _ptr(calls))
+    if rc != 0:
+        raise ValueError("Carr-Madan curve failed (n must be power of two)")
+    return strikes, calls
+
+
+def carr_madan_price(model, S, K, T, r=0.0, q=0.0, is_call=True,
+                     alpha=0.0, n=0, eta=0.0):
+    """Single-strike Carr-Madan price (cubic interp on the FFT curve)."""
+    _check_fourier()
+    return _lib.quant_carr_madan_price(ctypes.byref(model), S, K, T, r, q,
+                                       int(is_call), float(alpha), int(n),
+                                       float(eta))
+
+
+def lewis_price(model, S, K, T, r=0.0, q=0.0, is_call=True, u_max=0.0):
+    """Lewis integral price (adaptive quadrature; the referee)."""
+    _check_fourier()
+    return _lib.quant_lewis_price(ctypes.byref(model), S, K, T, r, q,
+                                  int(is_call), float(u_max))

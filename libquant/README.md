@@ -78,12 +78,28 @@ models, not a production trading system; no broker connection.
   equity, journal panel headers. Kept out of the core library so
   libquant stays libm-only; the Makefile builds
   `libquant_tearsheet.so` only when `../libplot` is present.
+- **Fourier pricing** (`src/fourier.c`, `quant_fourier.h`):
+  characteristic functions for Black-Scholes / Heston (little
+  Heston trap formulation, no branch-cut discontinuities) / Merton
+  jump-diffusion / Variance Gamma, inverted three ways that
+  cross-check each other: COS method (Fang-Oosterlee cosine series,
+  cumulant truncation range, delta/gamma from the series; the
+  recommended default), Carr-Madan FFT (hand-written radix-2,
+  whole strike curve in one transform, Simpson weights), and the
+  Lewis integral (adaptive Simpson quadrature, no damping/grid
+  choices; the referee). Deterministic prices for models with no
+  closed form -- no Monte Carlo noise, no Euler bias. Bermudan
+  early exercise via COS backward induction is not implemented
+  (American exercise: binomial tree, Black-Scholes only).
 - **Python binding** (`python/quant.py`): ctypes, numpy in/out;
   options, metrics, covariance/mean-variance/risk parity,
   single- and multi-asset backtest (v1 and v2, incl. corporate
   actions/constraints/execution kwargs) with Python strategy callbacks
   (history is truncated at bar i, so lookahead is impossible),
-  `param_sweep`, `walk_forward`, `deflated_sharpe`, and `tearsheet`
+  `param_sweep`, `walk_forward`, `deflated_sharpe`, Fourier
+  pricing (`fourier_model` + `cos_price`/`cos_greeks`/
+  `carr_madan_curve`/`carr_madan_price`/`lewis_price`/`cf_log_return`),
+  and `tearsheet`
   (loads the optional tearsheet .so).
 
 ## Usage
@@ -125,7 +141,17 @@ at 10% participation), half-spread execution price, vol targeting
 realising 8.00% against an 8% target on alternating +/-1% bars,
 walk-forward future-mutation invariance (first fold bitwise unchanged
 when later bars are replaced), DSR decreasing in trial count,
-tearsheet SVG structure (panels/heatmap/labels). ASan/UBSan clean. All seeds reported; Monte Carlo stderr excludes discretisation
+tearsheet SVG structure (panels/heatmap/labels). Fourier: CF anchors
+phi(0)=1 and phi(-i)=exp((r-q)T) for all four models, COS vs analytic
+Black-Scholes worst error 4e-14 over five strikes (N=256; convergence
+5e-2 at N=16 to 7e-15 at N=64), Carr-Madan vs Black-Scholes 2e-7 at
+defaults (grid/interpolation-limited, typically 1e-5..1e-4), Lewis vs
+Black-Scholes 2e-13, Heston COS 5.785155 vs the Fang-Oosterlee
+literature value (err 4e-7) and vs Heston Monte Carlo within
+stderr+bias allowance, Merton COS vs analytic series 5e-13, VG
+COS/Lewis/Carr-Madan mutually consistent, put-call parity under COS
+3e-11 worst across models, COS Greeks vs finite differences and
+analytic Black-Scholes Greeks. ASan/UBSan clean. All seeds reported; Monte Carlo stderr excludes discretisation
 bias, which is documented per function.
 
 ## Limitations (honest)
@@ -164,4 +190,11 @@ bias, which is documented per function.
   (understates fat tails), Kelly multi-asset amplifies estimation
   error (use fractional + shrinkage). No real order-book feed,
   venue rules, fees, latency or risk-limit enforcement.
+- Fourier pricers are European only. Carr-Madan needs a damping
+  alpha with E[S_T^(alpha+1)] finite -- Heston/VG have a finite
+  critical moment (moment explosion), so large alpha is invalid,
+  not just inaccurate; alpha/grid guidance is in quant_fourier.h.
+  COS accuracy depends on the truncation range (L) and term count
+  for very short maturities / extreme parameters; check by doubling
+  N and varying L. Lewis quadrature truncates at u_max (default 200).
 - Research tool: backtest results are not live-trading evidence.

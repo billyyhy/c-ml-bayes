@@ -12,6 +12,7 @@ is called done. No parity claims with scikit-learn / PyTorch / Stan.
   PSIS-LOO/WAIC/PPC/E-BFMI model checking, generic SBC harness,
   constraint transforms, MVN/LKJ, R-hat/ESS, Python binding.
 - **libquant** — vanilla/exotic options, SVI/Heston/Merton/Dupire,
+  Fourier pricing (CF + COS/Carr-Madan/Lewis for BS/Heston/Merton/VG),
   performance metrics, single/multi-asset next-bar backtest,
   mean-variance and risk parity, algo core (Almgren-Chriss,
   Avellaneda-Stoikov, Kelly, VaR/ES, order-book analytics),

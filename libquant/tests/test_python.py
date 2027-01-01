@@ -75,5 +75,19 @@ try:
 except RuntimeError as exc:
     print("tearsheet skipped:",exc)
 
+# Fourier pricing
+bs_m = q.fourier_model("bs", sigma=0.2)
+check("py cos bs", abs(q.cos_price(bs_m,100,100,1,r=0.03,q=0.01)-q.bs_call(100,100,1,sigma=0.2,r=0.03,q=0.01))<1e-9)
+h_m = q.fourier_model("heston", v0=0.04, kappa=2.0, theta=0.04, xi=0.3, rho=-0.7)
+check("py heston cos vs lewis", abs(q.cos_price(h_m,100,100,1,r=0.03,q=0.01)-q.lewis_price(h_m,100,100,1,r=0.03,q=0.01))<1e-8)
+check("py cf anchors", abs(q.cf_log_return(h_m,1,0,r=0.03,q=0.01)-1)<1e-12 and abs(q.cf_log_return(h_m,1,-1j,r=0.03,q=0.01)-np.exp(0.02))<1e-10)
+g = q.cos_greeks(h_m,100,100,1,r=0.03,q=0.01)
+check("py cos greeks sane", 0<g["delta"]<1 and g["gamma"]>0)
+strikes, calls = q.carr_madan_curve(h_m,100,1,r=0.03,q=0.01,n=4096)
+check("py carr-madan curve", len(strikes)==4096 and np.all(np.diff(strikes)>0))
+check("py carr-madan price", abs(q.carr_madan_price(bs_m,100,100,1,r=0.03,q=0.01)-q.bs_call(100,100,1,sigma=0.2,r=0.03,q=0.01))<1e-4)
+vg_m = q.fourier_model("vg", sigma=0.2, nu=0.2, theta=-0.1)
+check("py vg cos vs lewis", abs(q.cos_price(vg_m,100,100,1,r=0.03)-q.lewis_price(vg_m,100,100,1,r=0.03))<1e-8)
+
 print("ALL PYTHON PASS" if fails==0 else f"{fails} FAILURES")
 sys.exit(1 if fails else 0)

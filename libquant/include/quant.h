@@ -67,4 +67,5 @@ int quant_risk_parity(const double *cov,int p,double *w_out);
 #include "quant_options2.h"
 #include "quant_algo.h"
 #include "quant_multi.h"
+#include "quant_fourier.h"
 #endif

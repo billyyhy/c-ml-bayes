@@ -35,7 +35,7 @@ See [docs/01-why-c.md](docs/01-why-c.md).
 | [`libbayes/`](libbayes/) | **Bayesian inference (flagship).** Autodiff; NUTS/HMC, MH, slice, Gibbs; ADVI, Laplace, simplified Pathfinder; GLM / robust-t / state-space / GP / mixture models; PSIS-LOO, WAIC, PPC, E-BFMI; SBC harness; transforms, MVN/LKJ, R-hat/ESS | Yes |
 | [`libml/`](libml/) | Tensor autodiff; NN/conv/attention/RNN/LSTM/GRU/transformer; classical ML (SVM, GP, GMM, naive Bayes, LDA/QDA, DBSCAN, isolation forest, t-SNE, k-means, PCA); CART / random forest / histogram GBM (XGBoost/LightGBM/CatBoost-style, native NaN + categorical, GOSS, EFB, OpenMP); preprocessing, pipelines, hyperparameter search; serialization; ONNX export | Yes |
 | [`librl/`](librl/) | Bandits, MDP dynamic programming, tabular TD, DQN/A2C/PPO, DDPG/TD3/SAC; gridworld, cliff walking, CartPole, Pendulum, LQR with analytic ground truth | Not yet |
-| [`libquant/`](libquant/) | Vanilla + exotic options, SVI vol surface, Heston/Merton; metrics; single/multi-asset no-lookahead backtest; mean-variance + risk parity; algo core (Almgren-Chriss, Avellaneda-Stoikov, Kelly, VaR/ES) | Yes |
+| [`libquant/`](libquant/) | Vanilla + exotic options, SVI vol surface, Heston/Merton/VG, Fourier pricing (COS/Carr-Madan/Lewis); metrics; single/multi-asset no-lookahead backtest; mean-variance + risk parity; algo core (Almgren-Chriss, Avellaneda-Stoikov, Kelly, VaR/ES) | Yes |
 | [`libts/`](libts/) | ACF/PACF, AR/ARMA, GARCH(1,1), Kalman filter/smoother, ADF test, forecasts with prediction intervals | Not yet |
 | [`libstats/`](libstats/) | Kaplan–Meier + CIs, log-rank, Cox PH (Efron ties, Breslow baseline), Weibull/lognormal censored MLE, R(t)/h(t)/mean life | Not yet |
 | [`libplot/`](libplot/) | SVG plotting: line/scatter/bar/diverging/histogram/KDE density/heatmap/error bars/CI bands/box; multi-panel, log axes, sequential + categorical journal palettes, direct labels | C API |
@@ -159,7 +159,10 @@ Black-Scholes + Greeks (incl. vanna/volga/charm) + implied vol
 (error, not a plausible wrong number, when no solution exists);
 exotic options (American binomial, barrier, Asian, lookback,
 digital), SVI vol surface with arbitrage checks, Heston/Merton,
-Dupire local vol; Sharpe/Sortino/drawdown/Calmar metrics;
+Dupire local vol; Fourier pricing for models with no closed form
+(characteristic functions for BS/Heston little-trap/Merton/Variance
+Gamma inverted by COS, Carr-Madan FFT and the Lewis integral,
+cross-checking each other); Sharpe/Sortino/drawdown/Calmar metrics;
 single/multi-asset backtest where lookahead is impossible by
 construction (signal at close, execution at next open, costs +
 slippage, full accounting), v2 engine with corporate actions
@@ -173,7 +176,9 @@ square-root impact, order-book analytics (microprice/OFI),
 Avellaneda-Stoikov market making, Kelly, VaR/ES; Python binding.
 Evidence: Hull textbook prices, put-call parity to 1e-10, barrier
 in+out parity exact, SVI recovery RMSE 5.5e-17, Heston/Merton
-degenerating to Black-Scholes, Almgren-Chriss vs numerical
+degenerating to Black-Scholes, COS vs analytic Black-Scholes
+4e-14 and Heston COS vs Fang-Oosterlee literature value,
+Almgren-Chriss vs numerical
 integration <1e-6, VaR/ES vs known normal values, multi-asset
 accounting identity every bar.
 Limits: bar-based; borrow/margin/delist models are simplified
