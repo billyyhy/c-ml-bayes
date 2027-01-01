@@ -215,3 +215,53 @@ top-level c-ml-bayes one) covers MinGW/MSVC/Linux: C11, optional
 OpenMP (`-DCML_OPENMP=OFF` for serial), tests via CTest. Windows
 has **not been tested yet** (no Windows CI); MSYS2/MinGW is the
 intended route — see the top-level README "Windows" section. Fast-math stays on `src/models_batch.c` only (`/fp:fast` under MSVC; that file uses C99 `restrict`, a possible MSVC blocker). The Python binding searches `.dll`/`.so`/`.dylib`, registers the DLL folder via `os.add_dll_directory`, and an OpenMP build needs `libgomp-1.dll` findable (next to the DLL or MSYS2 bin on `PATH`).
+
+## Workflow 加速（2027-01-02）：non-centered 模板、診斷工具箱、自動調參
+Hierarchical 模型慢，樽頸通常唔係 sampler 本身，係砌模型、逐項
+check R-hat/ESS/divergence、再估下一輪 config。呢期將三樣收埋入
+library，一 call 搞掂；只加新 API，舊行為不變。
+
+- **模型模板** `src/models_hier.c`：hierarchical normal / Student-t /
+  logistic 各有 centered 同 non-centered 版（analytic gradient、
+  ctx 唯讀、chains 預設並行）；Student-t regression（analytic，
+  nu 可估計，取代 models2.c 嘅 finite-difference 版做首選）；
+  robust alpha（策略超額收益 `r_i ~ t_nu(alpha,sigma)`，nu 估計，
+  alpha prior 預設懷疑嘅 sd=0.02/期，可調）。入口
+  `bayes_nuts_sample_template(...)` / Python
+  `bayes.nuts_sample_template(name,y,X,groups,nu,prior_sd,...)`，
+  回傳 dict 連 `diagnostics`。Prior：mu_a~N(0,2^2)、tau~half-N(0,1)、
+  log_sigma~N(0,2^2)、hier beta~N(0,1)。
+- **Funnel benchmark**（`tests/test_workflow.c`，11 組、每組 3 obs、
+  真 tau=0.1、sigma=1、4 chains、warmup/draws 1000、target 0.9、
+  diagonal mass、單線程計時）：centered minESS=7、ESS/s≈2、
+  max R-hat=1.62（chain 困喺 funnel 頸，0 divergence 都係假象）；
+  non-centered minESS=1490、ESS/s≈527、max R-hat=1.004。
+  **ESS/s 約 300x**。弱組數據用 non-centered 係預設建議；組數據強
+  時 centered 可以反贏，兩個都留低俾你量度，唔好靠信仰揀。
+- **診斷工具箱** `bayes_diagnostics(draws,chains,n,dim,nuts,energy,out)`
+  / Python `bayes.diagnostics(...)`：rank-normalized split R-hat
+  （rank 同 folded 取 max）、bulk ESS、tail ESS（5/95% quantile
+  indicator）、MCSE、divergence/treedepth 總數同比例、E-BFMI
+  （要 caller 俾 energy；現有 NUTS result 唔保留 per-draw energy，
+  無 energy 時 min_ebfmi=NaN）、warning bitmask（R-hat>1.01、
+  ESS<400、divergence、treedepth>1%、E-BFMI<0.3）。ESS 用 Geyer
+  initial-monotone + FFT autocorrelation，cap 喺 S*log10(S)
+  （同 Stan 一樣，防 antithetic 誇張值）。驗證：iid ESS≈S、
+  AR(1) phi=0.9 ESS 278 對理論 ~211、shifted chains R-hat=2.83
+  正確 flag。舊 `bayes_rhat/bayes_ess` 行為不變。
+- **自動調參** `bayes_default_nuts_config(dim,hierarchical,seed)`
+  （hierarchical target_accept=0.9、dim<=64 dense mass）同
+  `bayes_autotune(diag,pilot_draws,...)` / Python `bayes.autotune(...)`：
+  divergence→升 target_accept（按 divergence 率升 0.05–0.15，
+  cap 0.99）；treedepth 飽和→升 max_treedepth（效率問題唔係 bias，
+  唔好用 target_accept 解決）；pilot max|corr|>0.6 且 dim<=100→
+  dense mass，dim>100→diagonal；pilot 唔收斂→warmup x1.5；
+  pilot 乾淨（R-hat<=1.01、ESS>=400、0 divergence）→warmup 減半
+  （floor 250）。**Warmup 縮短取捨講明**：只啱同一 model+data 重跑，
+  mass-matrix window 太短估唔準 covariance，改咗模型唔好用；
+  收斂但 ESS 低係加 draws 唔係加 warmup。建議連 reasons bitmask
+  一齊回傳，係 heuristic 唔係保證。
+- 驗證：八個模板 logpost gradient vs finite diff 誤差 <7e-9；
+  robust alpha 回收 0.0079（真 0.01，5% outlier 下）、Student-t
+  beta 回收 (0.97,1.94)（真 (1,2)）；`make test` 全 PASS、
+  CI CFLAGS override PASS、`OPENMP=0` PASS（ldd 無 libgomp）。

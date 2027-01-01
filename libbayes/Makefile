@@ -61,9 +61,9 @@ endif
 BATCH_CFLAGS = -ffast-math -fno-math-errno
 SRCS = src/bayes.c src/nuts.c src/transforms.c src/matrix.c src/models.c \
        src/vi.c src/mcmc.c src/models2.c src/checks.c src/sbc.c \
-       src/models_batch.c
+       src/models_batch.c src/models_hier.c src/workflow.c
 OBJS = $(SRCS:.c=.o)
-TESTS = $(addsuffix $(EXEEXT),test_bayes test_nuts test_phase3 test_phase4 test_phase6 test_batch test_mt)
+TESTS = $(addsuffix $(EXEEXT),test_bayes test_nuts test_phase3 test_phase4 test_phase6 test_batch test_mt test_workflow)
 all: libbayes.a libbayes.$(SHLIB_EXT) $(TESTS)
 libbayes.a: $(OBJS)
 	ar rcs $@ $^
@@ -77,6 +77,6 @@ libbayes.$(SHLIB_EXT): $(SRCS) src/models_batch.o include/bayes.h src/bayes_inte
 test_%$(EXEEXT): tests/test_%.c libbayes.a
 	$(CC) $(CFLAGS) $(OMPFLAGS) $< libbayes.a $(LDLIBS) -o $@
 test: $(TESTS) libbayes.$(SHLIB_EXT)
-	./test_bayes$(EXEEXT) && ./test_nuts$(EXEEXT) && ./test_phase3$(EXEEXT) && ./test_phase4$(EXEEXT) && ./test_phase6$(EXEEXT) && ./test_batch$(EXEEXT) && ./test_mt$(EXEEXT)
+	./test_bayes$(EXEEXT) && ./test_nuts$(EXEEXT) && ./test_phase3$(EXEEXT) && ./test_phase4$(EXEEXT) && ./test_phase6$(EXEEXT) && ./test_batch$(EXEEXT) && ./test_mt$(EXEEXT) && ./test_workflow$(EXEEXT)
 clean:
 	rm -f src/*.o *.dll.a libbayes.a libbayes.$(SHLIB_EXT) $(TESTS)

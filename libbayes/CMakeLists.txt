@@ -25,7 +25,9 @@ set(LIBBAYES_SOURCES
   src/models2.c
   src/checks.c
   src/sbc.c
-  src/models_batch.c)
+  src/models_batch.c
+  src/models_hier.c
+  src/workflow.c)
 
 # Object library so static and shared share one compile (with PIC,
 # like the Makefile objects).
@@ -107,6 +109,10 @@ if(CML_BUILD_TESTS)
   target_link_libraries(libbayes_test_batch PRIVATE bayes)
   set_target_properties(libbayes_test_batch PROPERTIES OUTPUT_NAME test_batch)
   add_test(NAME libbayes_test_batch COMMAND libbayes_test_batch)
+  add_executable(libbayes_test_workflow tests/test_workflow.c)
+  target_link_libraries(libbayes_test_workflow PRIVATE bayes)
+  set_target_properties(libbayes_test_workflow PROPERTIES OUTPUT_NAME test_workflow)
+  add_test(NAME libbayes_test_workflow COMMAND libbayes_test_workflow)
   add_executable(libbayes_test_mt tests/test_mt.c)
   target_link_libraries(libbayes_test_mt PRIVATE bayes)
   set_target_properties(libbayes_test_mt PROPERTIES OUTPUT_NAME test_mt)

@@ -317,4 +317,152 @@ int bayes_nuts_sample_batch(BayesBatchModel *model,
                             const BayesNutsConfig *cfg, const double *init,
                             BayesNutsResult *out);
 
+/* ---------- Workflow: diagnostics + autotuning (workflow.c) ----------
+ * One-call diagnostics in the Vehtari et al. (2021) style: rank-
+ * normalized split R-hat (max of rank and folded), bulk ESS (rank-
+ * normalized), tail ESS (5%/95% quantile indicators), MCSE of the
+ * mean. ESS uses Geyer initial-monotone pairs on FFT autocorrelations
+ * of the split chains. This complements (does not replace) the older
+ * bayes_rhat/bayes_ess, whose behaviour is unchanged. */
+enum {
+    BAYES_DIAG_WARN_RHAT       = 1 << 0, /* max split R-hat > 1.01 */
+    BAYES_DIAG_WARN_ESS_BULK   = 1 << 1, /* min bulk ESS < 400 */
+    BAYES_DIAG_WARN_ESS_TAIL   = 1 << 2, /* min tail ESS < 400 */
+    BAYES_DIAG_WARN_DIVERGENCE = 1 << 3, /* any post-warmup divergence */
+    BAYES_DIAG_WARN_TREEDEPTH  = 1 << 4, /* >1% of draws hit max depth */
+    BAYES_DIAG_WARN_EBFMI      = 1 << 5  /* min E-BFMI < 0.3 */
+};
+typedef struct {
+    double *mean, *sd, *mcse_mean;   /* per parameter, dim */
+    double *rhat;                    /* rank-normalized split R-hat */
+    double *ess_bulk, *ess_tail;
+    double max_rhat, min_ess_bulk, min_ess_tail;
+    double treedepth_frac;           /* NaN if no NUTS result given */
+    double min_ebfmi;                /* NaN if no energy given */
+    double min_accept;               /* NaN if no NUTS result given */
+    int total_divergences;           /* -1 if no NUTS result given */
+    int total_treedepth_hits;        /* -1 if no NUTS result given */
+    int n_bad_rhat;                  /* params with R-hat > 1.01 */
+    int warnings;                    /* BAYES_DIAG_WARN_* bitmask */
+    int chains, n_draws, dim;
+} BayesDiagnostics;
+/* draws: chains x n x dim. nuts (optional, may be NULL) supplies
+ * divergences/treedepth/accept; energy (optional, chains x n, may be
+ * NULL) supplies E-BFMI. The current NUTS result does not retain
+ * per-draw energy, so E-BFMI is only available to callers who have
+ * energies from elsewhere. Returns 0 on success. */
+int  bayes_diagnostics(const double *draws, int chains, int n, int dim,
+                       const BayesNutsResult *nuts, const double *energy,
+                       BayesDiagnostics *out);
+void bayes_diagnostics_free(BayesDiagnostics *d);
+
+/* Autotuning recommendations. These are heuristics with the reasoning
+ * returned as a bitmask, not guarantees: they encode the standard
+ * Stan-workflow moves (raise target_accept on divergences, raise
+ * max_treedepth on saturation, dense mass when parameters are
+ * strongly correlated and dim is small enough to afford it, shorter
+ * warmup only for a rerun of the same model+data after a clean pilot).
+ * Warmup shortening trades adaptation quality for time: the mass-
+ * matrix windows need enough draws to estimate covariance, so the
+ * floor is 250 and it is never recommended after a bad pilot. */
+enum {
+    BAYES_TUNE_RAISE_ACCEPT   = 1 << 0,
+    BAYES_TUNE_RAISE_TREEDEPTH= 1 << 1,
+    BAYES_TUNE_DENSE_MASS     = 1 << 2,
+    BAYES_TUNE_DIAGONAL_MASS  = 1 << 3,
+    BAYES_TUNE_LONGER_WARMUP  = 1 << 4,
+    BAYES_TUNE_SHORTER_WARMUP = 1 << 5,
+    BAYES_TUNE_MORE_DRAWS     = 1 << 6
+};
+typedef struct {
+    BayesNutsConfig cfg;      /* recommended config (dim filled in) */
+    double max_abs_corr;      /* pilot max |correlation|, NaN if none */
+    int reasons;              /* BAYES_TUNE_* bitmask */
+} BayesTuneAdvice;
+/* Sensible starting config before any pilot: hierarchical models get
+ * target_accept 0.9 (funnel geometry), dense mass for dim <= 64
+ * (O(dim^3) warmup cost is still trivial there and correlated
+ * posteriors are common), diagonal above that. n_threads=0 (caller
+ * resolves; batch/template entry points treat <=0 as all cores). */
+BayesNutsConfig bayes_default_nuts_config(int dim, int hierarchical,
+                                          unsigned long long seed);
+/* Recommend the next config from a pilot run's diagnostics + draws
+ * (draws used only for the correlation estimate; may be NULL, in
+ * which case the mass-matrix choice is left as in current).
+ * current may be NULL (defaults from bayes_default_nuts_config). */
+int bayes_autotune(const BayesDiagnostics *diag,
+                   const double *pilot_draws, int chains, int n, int dim,
+                   const BayesNutsConfig *current, BayesTuneAdvice *out);
+
+/* ---------- Model templates (models_hier.c) ----------
+ * Full-C analytic-gradient logposts, thread-safe ctx (read-only data;
+ * scratch is per-call), so chains can run in parallel with no Python
+ * callback. Priors (all templates): mu_a ~ N(0,2^2); tau ~ half-N(0,1)
+ * (log_tau parameterisation, Jacobian included); log_sigma ~ N(0,2^2);
+ * hierarchical beta ~ N(0,1); group effects as below.
+ *
+ * Hierarchical normal / Student-t: y_i ~ N or t_nu(a_g + X_i beta, sigma),
+ * a_g ~ N(mu_a, tau). X may be NULL with P=0 (intercept-only groups).
+ *   centered:     theta = [mu_a, log_tau, log_sigma, a[G], beta[P]]
+ *   non-centered: theta = [mu_a, log_tau, log_sigma, z[G], beta[P]],
+ *                 a_g = mu_a + tau*z_g, z_g ~ N(0,1)
+ * Non-centered wins when group data are weak / tau near 0 (funnel);
+ * centered wins when group data are strong. Neither dominates: the
+ * benchmark in tests/test_workflow.c measures both.
+ * nu <= 0 in BayesHierModel selects the normal likelihood. */
+typedef struct { const double *y; const double *X; const int *t_idx;
+                 int n, G, P; double nu; } BayesHierModel;
+double bayes_hier_normal_centered_logpost(const double *th, double *g, void *ctx);
+double bayes_hier_normal_noncentered_logpost(const double *th, double *g, void *ctx);
+double bayes_hier_student_t_centered_logpost(const double *th, double *g, void *ctx);
+double bayes_hier_student_t_noncentered_logpost(const double *th, double *g, void *ctx);
+/* Hierarchical logistic, centered (the existing
+ * bayes_hier_logistic_logpost is the non-centered form; same priors):
+ * theta = [mu_a, log_tau, a[G], beta[P]], ctx is BayesHierLogistic. */
+double bayes_hier_logistic_centered_logpost(const double *th, double *g, void *ctx);
+/* Student-t regression with analytic gradient (the models2.c robust-t
+ * uses finite differences and fixed nu=4; this one is analytic and
+ * takes nu from ctx; nu <= 0 estimates nu: theta gains log(nu-2) with
+ * log(nu-2) ~ N(log 4, 1), i.e. median nu = 6).
+ * theta = [beta[P], log_sigma] (+ [log_nu_excess] if estimating).
+ * beta ~ N(0, prior_sd^2), prior_sd <= 0 -> 5 (as robust-t). */
+typedef struct { const double *y; const double *X; int n, P;
+                 double nu; double prior_sd; } BayesStudentT;
+double bayes_student_t_logpost(const double *th, double *g, void *ctx);
+/* Robust alpha for strategy excess returns: r_i ~ t_nu(alpha, sigma),
+ * nu estimated as above. theta = [alpha, log_sigma, log_nu_excess].
+ * alpha ~ N(0, prior_alpha_sd^2) in per-period return units;
+ * prior_alpha_sd <= 0 -> 0.02 (a skeptical 2%-per-period prior;
+ * pass e.g. 0.005 for a stronger skeptic or 0.10 for weak). */
+typedef struct { const double *r; int n; double prior_alpha_sd; } BayesRobustAlpha;
+double bayes_robust_alpha_logpost(const double *th, double *g, void *ctx);
+
+/* One entry point for the templates: data handed over once, logpost
+ * entirely in C, chains parallel by default (cfg.n_threads <= 0 = all
+ * cores, 1 = sequential; same convention as bayes_nuts_sample_batch).
+ * cfg may be NULL (bayes_default_nuts_config; hierarchical templates
+ * get target_accept 0.9). cfg.dim is ignored/overwritten.
+ * X/t_idx may be NULL when P=0 / the template has no groups.
+ * nu: Student-t templates (<=0 estimates nu for STUDENT_T, fixed
+ * required >0 for HIER_STUDENT_T_*; ignored otherwise).
+ * prior_sd: STUDENT_T beta prior / ROBUST_ALPHA alpha prior
+ * (<=0 = template default); ignored by hierarchical templates. */
+typedef enum {
+    BAYES_TEMPLATE_HIER_NORMAL_CENTERED = 0,
+    BAYES_TEMPLATE_HIER_NORMAL_NONCENTERED,
+    BAYES_TEMPLATE_HIER_LOGISTIC_CENTERED,
+    BAYES_TEMPLATE_HIER_LOGISTIC_NONCENTERED,
+    BAYES_TEMPLATE_HIER_STUDENT_T_CENTERED,
+    BAYES_TEMPLATE_HIER_STUDENT_T_NONCENTERED,
+    BAYES_TEMPLATE_STUDENT_T,
+    BAYES_TEMPLATE_ROBUST_ALPHA
+} BayesTemplate;
+int bayes_template_dim(BayesTemplate t, int P, int G, double nu);
+int bayes_nuts_sample_template(BayesTemplate t,
+                               const double *y, const double *X,
+                               const int *t_idx, int n, int P, int G,
+                               double nu, double prior_sd,
+                               const BayesNutsConfig *cfg, const double *init,
+                               BayesNutsResult *out);
+
 #endif /* BAYES_H */
