@@ -133,8 +133,12 @@ double eval = rl_sac_train(&env,&cfg,&rng,&st);
 - **SAC Pendulum 3/3 seeds** eval -153 / -137 / -146 (15k steps,
   50 eval episodes; random -1257). Auto-alpha shrinks 0.2 -> ~0.01,
   final entropy -0.7..-1.0 vs target -1.
-- **TD3 Pendulum** eval -170, **DDPG Pendulum** eval -142
-  (1 seed each, 15k steps).
+- **TD3 Pendulum 3 seeds** eval -170 / -160 / -148, median -160
+  (15k steps; gate is the median, not the mean -- seed outcomes are
+  heavy-tailed, and under CI flags `-O2` generic the same seeds give
+  -432 / -163 / -152, median -163 but mean -249: one failed run
+  should not fail the suite, nor should the gate be a coin flip).
+  **DDPG Pendulum** eval -142 (1 seed, 15k steps).
 - **SAC LQR 2 seeds** eval -5.32 / -5.26 vs analytic optimum
   -5.14: cost within 4% of optimal (12k steps, 200 eval episodes).
 - **TD3 LQR** -7.8, **DDPG LQR** -8.7 (1 seed each; zero policy

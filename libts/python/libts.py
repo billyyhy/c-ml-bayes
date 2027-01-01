@@ -198,7 +198,8 @@ class Rng:
 
 
 def norm_quantile(p):
-    """Inverse standard-normal CDF (Acklam approximation), p in (0,1)."""
+    """Inverse standard-normal CDF (Acklam guess + Halley refinement,
+    |error| < 1e-11), p in (0,1)."""
     return _lib.ts_norm_quantile(float(p))
 
 

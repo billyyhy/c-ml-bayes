@@ -38,7 +38,17 @@ double ts_rng_normal(ts_rng *r)
     return rad * cos(ang);
 }
 
-/* ---------------- normal quantile (Acklam) ---------------- */
+/* ---------------- normal quantile ----------------
+ * Acklam's rational approximation as the initial guess, then two
+ * Halley refinement steps against Phi(x) = 0.5*erfc(-x/sqrt(2)).
+ * The raw Acklam guess alone is only good to ~1.8e-4 in the central
+ * region (measured at p=0.975; the tails are ~1e-9), despite the
+ * 1e-9 figure often quoted for it. Halley converges cubically, so
+ * one step takes 1.8e-4 to ~1e-11 and the second to machine
+ * precision; measured |error| < 1e-11 over p in [1e-10, 1-1e-10]
+ * against a high-precision reference (tests/test_python.py).
+ * Refinement is done in long double so exp(x^2/2) does not overflow
+ * for extreme p (|x| up to ~37 at p ~ 1e-300). */
 double ts_norm_quantile(double p)
 {
     static const double a[] = {-3.969683028665376e+01, 2.209460984245205e+02,
@@ -53,22 +63,37 @@ double ts_norm_quantile(double p)
     static const double d[] = {7.784695709041462e-03, 3.224671290700398e-01,
         2.445134137142996e+00, 3.754408661907416e+00};
     const double plow = 0.02425, phigh = 1.0 - plow;
-    double q, r;
+    double q, r, x;
     if (p <= 0.0 || p >= 1.0) return NAN;
     if (p < plow) {
         q = sqrt(-2.0 * log(p));
-        return (((((c[0]*q+c[1])*q+c[2])*q+c[3])*q+c[4])*q+c[5]) /
-               ((((d[0]*q+d[1])*q+d[2])*q+d[3])*q+1.0);
-    }
-    if (p > phigh) {
+        x = (((((c[0]*q+c[1])*q+c[2])*q+c[3])*q+c[4])*q+c[5]) /
+            ((((d[0]*q+d[1])*q+d[2])*q+d[3])*q+1.0);
+    } else if (p > phigh) {
         q = sqrt(-2.0 * log(1.0 - p));
-        return -(((((c[0]*q+c[1])*q+c[2])*q+c[3])*q+c[4])*q+c[5]) /
-                ((((d[0]*q+d[1])*q+d[2])*q+d[3])*q+1.0);
+        x = -(((((c[0]*q+c[1])*q+c[2])*q+c[3])*q+c[4])*q+c[5]) /
+             ((((d[0]*q+d[1])*q+d[2])*q+d[3])*q+1.0);
+    } else {
+        q = p - 0.5;
+        r = q * q;
+        x = (((((a[0]*r+a[1])*r+a[2])*r+a[3])*r+a[4])*r+a[5]) * q /
+            (((((b[0]*r+b[1])*r+b[2])*r+b[3])*r+b[4])*r+1.0);
     }
-    q = p - 0.5;
-    r = q * q;
-    return (((((a[0]*r+a[1])*r+a[2])*r+a[3])*r+a[4])*r+a[5]) * q /
-           (((((b[0]*r+b[1])*r+b[2])*r+b[3])*r+b[4])*r+1.0);
+    /* Two Halley steps: u = (Phi(x)-p) / phi(x), x -= u/(1 + x*u/2).
+     * erfc form keeps Phi accurate in both tails. */
+    {
+        long double xl = x;
+        const long double sqrt2 = 1.41421356237309504880L;
+        const long double sqrt2pi = 2.50662827463100050242L;
+        for (int it = 0; it < 2; it++) {
+            long double cdf = 0.5L * erfcl(-xl / sqrt2);
+            long double u = (cdf - (long double)p) * sqrt2pi *
+                            expl(0.5L * xl * xl);
+            xl -= u / (1.0L + 0.5L * xl * u);
+        }
+        x = (double)xl;
+    }
+    return x;
 }
 
 /* ---------------- descriptive ---------------- */

@@ -23,7 +23,7 @@ make test   # C simulation suite + Python binding tests (fixed seeds)
 | ADF | `ts_adf` | regression with none/constant/trend, AIC lag selection up to Schwert's rule, MacKinnon-style critical values (approximate, see below) |
 | Forecast | `ts_ar_forecast`, `ts_arma_forecast`, `ts_kalman_forecast`, `ts_forecast_interval` | psi-weight forecast-error variances; Gaussian intervals |
 | Bootstrap | `ts_block_bootstrap_mean` | circular moving block bootstrap for the mean (block_len=1 = iid), percentile CI, OpenMP-parallel replications |
-| Utilities | `ts_rng_*`, `ts_norm_quantile`, `ts_ols` | splitmix64 + Box–Muller simulation RNG; Acklam inverse-normal; small OLS |
+| Utilities | `ts_rng_*`, `ts_norm_quantile`, `ts_ols` | splitmix64 + Box–Muller simulation RNG; inverse-normal (Acklam guess + Halley refinement, |err| < 1e-11); small OLS |
 
 Sign convention: `y_t − μ = Σ φᵢ(y_{t−i} − μ) + e_t + Σ θⱼ e_{t−j}`
 (MA sign "+", as in R). Models are plain structs with fixed-size

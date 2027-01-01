@@ -10,8 +10,17 @@ def check(name, cond):
     if not cond: fails += 1
 
 # --- utilities / hand values ---
-# Acklam approximation: observed error at 0.975 is ~1.8e-4
-check("norm_quantile 0.975 (Acklam approx)", abs(ts.norm_quantile(0.975) - 1.959963984540054) < 5e-4)
+# Acklam guess alone errs ~1.8e-4 at p=0.975; Halley refinement
+# against erfc must bring it under 1e-9 (measured <1e-12).
+# Reference values: statistics.NormalDist().inv_cdf (high precision).
+_qref = {0.975: 1.959963984540054, 0.025: -1.959963984540054,
+         0.9: 1.2815515655446004, 0.75: 0.6744897501960817,
+         0.001: -3.090232306167813, 0.995: 2.5758293035489004,
+         1e-6: -4.753424308822899, 1 - 1e-6: 4.753424308817089,
+         1e-10: -6.361340902404056, 0.5: 0.0}
+_qerr = max(abs(ts.norm_quantile(p) - v) for p, v in _qref.items())
+print(f"  norm_quantile max err vs reference {_qerr:.2e}")
+check("norm_quantile Halley-refined <1e-9", _qerr < 1e-9)
 check("mean/var hand", ts.mean([1, 2, 3, 4]) == 2.5 and abs(ts.var([1, 2, 3, 4]) - 5 / 3) < 1e-12)
 r1, r2 = ts.Rng(42), ts.Rng(42)
 check("rng deterministic", np.array_equal(r1.normal(100), r2.normal(100)))
