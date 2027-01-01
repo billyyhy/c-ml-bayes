@@ -19,6 +19,32 @@ const char *plot_palette_color(PlotPalette pal, int step) {
     return PALETTES[pal][step];
 }
 
+/* Categorical journal palettes: public ggsci colour values, for
+ * unordered groups only (not magnitude). */
+static const char *CAT_PALETTES[8][5] = {
+    {"#E64B35", "#4DBBD5", "#00A087", "#3C5488", "#F39B7F"}, /* NPG */
+    {"#2A6EBB", "#F0AB00", "#C50084", "#7D5CC6", "#E37222"}, /* BMJ */
+    {"#374E55", "#DF8F44", "#00A1D5", "#B24745", "#79AF97"}, /* JAMA */
+    {"#D51317", "#F39200", "#EFD500", "#95C11F", "#007B3D"}, /* Frontiers */
+    {"#00468B", "#ED0000", "#42B540", "#0099B4", "#925E9F"}, /* Lancet Oncology */
+    {"#BC3C29", "#0072B5", "#E18727", "#20854E", "#7876B1"}, /* NEJM */
+    {"#3B4992", "#EE0000", "#008B45", "#631879", "#008280"}, /* Science AAAS */
+    {"#0073C2", "#EFC000", "#868686", "#CD534C", "#7AA6DC"}  /* JCO */
+};
+static const char *CAT_NAMES[8] = {
+    "NPG", "BMJ", "JAMA", "Frontiers", "Lancet Oncology",
+    "NEJM", "Science (AAAS)", "JCO"
+};
+const char *plot_categorical_color(PlotCategoricalPalette pal, int index) {
+    if (pal < 0 || pal > 7) return NULL;
+    int i = index % 5; if (i < 0) i += 5;
+    return CAT_PALETTES[pal][i];
+}
+const char *plot_categorical_palette_name(PlotCategoricalPalette pal) {
+    if (pal < 0 || pal > 7) return NULL;
+    return CAT_NAMES[pal];
+}
+
 /* ---------- string buffer ---------- */
 typedef struct { char *s; size_t len, cap; } Buf;
 static void buf_put(Buf *b, const char *txt) {
@@ -67,9 +93,12 @@ static char **xcopy_labels(const char *const *labels, int n) {
 
 /* ---------- data model ---------- */
 enum { IT_LINE, IT_SCATTER, IT_ERRORBAR, IT_BAND, IT_BAR, IT_GROUPED,
-       IT_DIVERGING, IT_HIST, IT_HEATMAP, IT_BOX };
+       IT_DIVERGING, IT_HIST, IT_HEATMAP, IT_BOX, IT_DENSITY };
 typedef struct {
     int type, n, m, color, bins;
+    int mode;          /* heatmap: 0 sequential, 1 diverging */
+    int color_explicit;
+    double limit;      /* diverging heatmap symmetric limit */
     double *x, *y, *z;
     int *counts;
     char *label;
@@ -83,6 +112,7 @@ struct PlotPanel {
     char *title, *xlabel, *ylabel;
     double xlo, xhi, ylo, yhi;
     int has_xlim, has_ylim, xlog, ylog, legend;
+    int header;        /* -1 inherit figure, 0 off, 1 on */
     Item *items; int nitems, cap;
     int auto_color;
 };
@@ -90,6 +120,8 @@ struct Plot {
     int w, h;
     char *title;
     PlotPalette pal;
+    PlotCategoricalPalette cat_pal;
+    int panel_header;
     PlotPanel **panels; int npanels, cap;
 };
 
@@ -99,9 +131,15 @@ Plot *plot_create(int width, int height, const char *title) {
     p->h = height > 0 ? height : 500;
     p->title = xstrdup(title);
     p->pal = PLOT_PALETTE_BLUES;
+    p->cat_pal = PLOT_CAT_NONE;
     return p;
 }
 void plot_set_palette(Plot *p, PlotPalette pal) { if (p) p->pal = pal; }
+void plot_set_categorical_palette(Plot *p, PlotCategoricalPalette pal) {
+    if (p) p->cat_pal = (pal >= -1 && pal <= 7) ? pal : PLOT_CAT_NONE;
+}
+void plot_set_panel_header(Plot *p, int on) { if (p) p->panel_header = !!on; }
+void plot_panel_set_header(PlotPanel *pn, int on) { if (pn) pn->header = !!on; }
 
 PlotPanel *plot_add_panel(Plot *p, int row, int col, int rows, int cols,
                           const char *title) {
@@ -109,6 +147,7 @@ PlotPanel *plot_add_panel(Plot *p, int row, int col, int rows, int cols,
     pn->fig = p; pn->row = row; pn->col = col;
     pn->rows = rows > 0 ? rows : 1; pn->cols = cols > 0 ? cols : 1;
     pn->index = p->npanels;
+    pn->header = -1;
     pn->title = xstrdup(title);
     if (p->npanels == p->cap) {
         p->cap = p->cap ? p->cap * 2 : 4;
@@ -133,7 +172,8 @@ static Item *add_item(PlotPanel *pn, int type, int color) {
     Item *it = &pn->items[pn->nitems++];
     memset(it, 0, sizeof *it);
     it->type = type;
-    it->color = color >= 0 ? color : (pn->auto_color++ % 4);
+    it->color_explicit = color >= 0;
+    it->color = color >= 0 ? color : pn->auto_color++;
     return it;
 }
 void plot_line(PlotPanel *pn, const double *x, const double *y, int n,
@@ -178,6 +218,11 @@ void plot_diverging_bar(PlotPanel *pn, const char *const *labels,
     it->y = xcopy(v, n); it->n = n;
     it->labels = xcopy_labels(labels, n); it->nlabels = n;
 }
+void plot_density(PlotPanel *pn, const double *data, int n,
+                  const char *label, int color) {
+    Item *it = add_item(pn, IT_DENSITY, color);
+    it->x = xcopy(data, n); it->n = n; it->label = xstrdup(label);
+}
 void plot_histogram(PlotPanel *pn, const double *data, int n, int bins,
                     int color) {
     Item *it = add_item(pn, IT_HIST, color);
@@ -189,6 +234,13 @@ void plot_heatmap(PlotPanel *pn, const double *mat, int rows, int cols,
     it->x = xcopy(mat, rows * cols); it->n = rows; it->m = cols;
     it->labels = xcopy_labels(rl, rows); it->nlabels = rl ? rows : 0;
     it->labels2 = xcopy_labels(cl, cols); it->nlabels2 = cl ? cols : 0;
+}
+void plot_heatmap_diverging(PlotPanel *pn, const double *mat, int rows,
+                            int cols, const char *const *rl,
+                            const char *const *cl, double limit) {
+    plot_heatmap(pn, mat, rows, cols, rl, cl);
+    Item *it = &pn->items[pn->nitems - 1];
+    it->mode = 1; it->limit = limit;
 }
 void plot_box(PlotPanel *pn, const char *const *labels, const double *data,
               const int *counts, int ng) {
@@ -257,6 +309,46 @@ static void fmt_num(char *dst, size_t sz, double v) {
     else snprintf(dst, sz, "%.3g", v);
 }
 
+/* ---------- KDE ---------- */
+static int cmp_d_fwd(const void *a, const void *b) {
+    double d = *(const double *)a - *(const double *)b;
+    return d < 0 ? -1 : d > 0 ? 1 : 0;
+}
+static double quantile_sorted(const double *s, int n, double q) {
+    if (n == 1) return s[0];
+    double pos = q * (n - 1);
+    int i = (int)floor(pos);
+    double f = pos - i;
+    return s[i] * (1 - f) + s[i + 1 < n ? i + 1 : i] * f;
+}
+double plot_kde_bandwidth(const double *data, int n) {
+    if (!data || n < 2) return 1.0;
+    double mean = 0;
+    for (int i = 0; i < n; i++) mean += data[i];
+    mean /= n;
+    double var = 0;
+    for (int i = 0; i < n; i++) var += (data[i] - mean) * (data[i] - mean);
+    double sd = sqrt(var / (n - 1));
+    double *s = xcopy(data, n);
+    qsort(s, n, sizeof(double), cmp_d_fwd);
+    double iqr = quantile_sorted(s, n, 0.75) - quantile_sorted(s, n, 0.25);
+    free(s);
+    double scale = sd;
+    if (iqr > 0) scale = fmin(sd, iqr / 1.34);
+    if (!(scale > 0)) scale = sd > 0 ? sd : 1.0;
+    double h = 0.9 * scale * pow((double)n, -0.2);
+    return h > 0 ? h : 1.0;
+}
+double plot_kde_eval(const double *data, int n, double h, double x) {
+    if (!data || n <= 0 || !(h > 0)) return 0;
+    double sum = 0;
+    for (int i = 0; i < n; i++) {
+        double u = (x - data[i]) / h;
+        sum += exp(-0.5 * u * u);
+    }
+    return sum / (n * h * sqrt(2 * 3.14159265358979323846));
+}
+
 /* ---------- rendering ---------- */
 typedef struct { double x0, y0, x1, y1; } Rect; /* plot area */
 static void text_el(Buf *b, double x, double y, const char *anchor,
@@ -294,6 +386,39 @@ static void seq_color(PlotPalette pal, double t, char *dst, size_t sz) {
              (int)lround(r1 + (r2 - r1) * f),
              (int)lround(g1 + (g2 - g1) * f),
              (int)lround(b1 + (b2 - b1) * f));
+}
+
+/* Mix hex colour toward white by frac (0 = colour, 1 = white). */
+static void tint_color(const char *hex, double frac, char *dst, size_t sz) {
+    int r, g, b; hex_rgb(hex, &r, &g, &b);
+    snprintf(dst, sz, "#%02X%02X%02X",
+             (int)lround(r + (255 - r) * frac),
+             (int)lround(g + (255 - g) * frac),
+             (int)lround(b + (255 - b) * frac));
+}
+/* Series colour: categorical palette if selected (cycle 5), else
+ * sequential step (explicit steps 0..4; auto indices cycle 0..3 so
+ * the near-white step stays a background/band colour). */
+static const char *series_color(Plot *fig, int index, int explicit_) {
+    if (fig->cat_pal != PLOT_CAT_NONE)
+        return plot_categorical_color(fig->cat_pal, index);
+    if (explicit_) return plot_palette_color(fig->pal, index);
+    int i = index % 4; if (i < 0) i += 4;
+    return plot_palette_color(fig->pal, i);
+}
+/* Diverging colour: t in [-1,1]; blue/teal -> white -> red. */
+static void diverging_color(double t, char *dst, size_t sz) {
+    static const int NEG[3] = {0x1F, 0x78, 0xB4};
+    static const int MID[3] = {0xF7, 0xF7, 0xF7};
+    static const int POS[3] = {0xD7, 0x30, 0x1F};
+    if (t < -1) t = -1; if (t > 1) t = 1;
+    const int *a = t < 0 ? NEG : MID;
+    const int *b = t < 0 ? MID : POS;
+    double f = t < 0 ? t + 1 : t;
+    snprintf(dst, sz, "#%02X%02X%02X",
+             (int)lround(a[0] + (b[0] - a[0]) * f),
+             (int)lround(a[1] + (b[1] - a[1]) * f),
+             (int)lround(a[2] + (b[2] - a[2]) * f));
 }
 
 static void panel_limits(PlotPanel *pn, double *xlo, double *xhi,
@@ -353,6 +478,19 @@ static void panel_limits(PlotPanel *pn, double *xlo, double *xhi,
             free(cnt);
             yl = fmin(yl, 0); yh = fmax(yh, mc);
         } break;
+        case IT_DENSITY: {
+            double h = plot_kde_bandwidth(it->x, it->n);
+            double mn = 1e300, mx = -1e300;
+            for (int i = 0; i < it->n; i++) {
+                mn = fmin(mn, it->x[i]); mx = fmax(mx, it->x[i]);
+            }
+            xl = fmin(xl, mn - 3 * h); xh = fmax(xh, mx + 3 * h);
+            yl = fmin(yl, 0);
+            for (int i = 0; i <= 80; i++) {
+                double xv = mn - 3 * h + (mx - mn + 6 * h) * i / 80;
+                yh = fmax(yh, plot_kde_eval(it->x, it->n, h, xv));
+            }
+        } break;
         default: break;
         }
     }
@@ -379,6 +517,8 @@ static void render_heatmap(Buf *b, PlotPanel *pn, Item *it, Rect r) {
     for (int i = 0; i < it->n * it->m; i++) {
         mn = fmin(mn, it->x[i]); mx = fmax(mx, it->x[i]);
     }
+    double lim = it->limit > 0 ? it->limit : fmax(fabs(mn), fabs(mx));
+    if (!(lim > 0)) lim = 1;
     double cw = (r.x1 - r.x0) / it->m, ch = (r.y1 - r.y0) / it->n;
     for (int i = 0; i < it->n; i++) {
         if (it->labels)
@@ -386,19 +526,50 @@ static void render_heatmap(Buf *b, PlotPanel *pn, Item *it, Rect r) {
                     "#333333", it->labels[i]);
         for (int j = 0; j < it->m; j++) {
             double v = it->x[i * it->m + j];
-            double t = mx > mn ? (v - mn) / (mx - mn) : 0.5;
-            char col[16]; seq_color(pn->fig->pal, t, col, sizeof col);
+            char col[16];
+            double t;
+            if (it->mode == 1) {
+                t = v / lim;
+                diverging_color(t, col, sizeof col);
+            } else {
+                t = mx > mn ? (v - mn) / (mx - mn) : 0.5;
+                seq_color(pn->fig->pal, t, col, sizeof col);
+            }
             buf_fmt(b, "<rect x=\"%.1f\" y=\"%.1f\" width=\"%.1f\" height=\"%.1f\" fill=\"%s\" stroke=\"#FFFFFF\"/>\n",
                     r.x0 + j * cw, r.y0 + i * ch, cw, ch, col);
-            char num[32]; fmt_num(num, sizeof num, v);
-            text_el(b, r.x0 + (j + 0.5) * cw, r.y0 + (i + 0.5) * ch + 4,
-                    "middle", 10, 0, t > 0.62 ? "#FFFFFF" : "#1A1A1A", num);
+            if (it->mode != 1) {
+                char num[32]; fmt_num(num, sizeof num, v);
+                text_el(b, r.x0 + (j + 0.5) * cw, r.y0 + (i + 0.5) * ch + 4,
+                        "middle", 10, 0, t > 0.62 ? "#FFFFFF" : "#1A1A1A", num);
+            }
         }
     }
     if (it->labels2)
         for (int j = 0; j < it->m; j++)
             text_el(b, r.x0 + (j + 0.5) * cw, r.y1 + 16, "middle", 11, 0,
                     "#333333", it->labels2[j]);
+    if (it->mode == 1) {
+        /* colour bar: red (+lim) top, white (0), blue/teal (-lim) */
+        double bx = r.x1 + 14, bw = 12;
+        char cpos[16], cmid[16], cneg[16];
+        diverging_color(1, cpos, sizeof cpos);
+        diverging_color(0, cmid, sizeof cmid);
+        diverging_color(-1, cneg, sizeof cneg);
+        buf_fmt(b, "<defs><linearGradient id=\"divbar%d\" x1=\"0\" y1=\"0\" x2=\"0\" y2=\"1\">"
+                   "<stop offset=\"0\" stop-color=\"%s\"/>"
+                   "<stop offset=\"0.5\" stop-color=\"%s\"/>"
+                   "<stop offset=\"1\" stop-color=\"%s\"/>"
+                   "</linearGradient></defs>\n", pn->index, cpos, cmid, cneg);
+        buf_fmt(b, "<rect x=\"%.1f\" y=\"%.1f\" width=\"%.1f\" height=\"%.1f\" fill=\"url(#divbar%d)\" stroke=\"#CCCCCC\"/>\n",
+                bx, r.y0, bw, r.y1 - r.y0, pn->index);
+        char num[32];
+        fmt_num(num, sizeof num, lim);
+        text_el(b, bx + bw + 5, r.y0 + 10, "start", 11, 0, "#333333", num);
+        text_el(b, bx + bw + 5, (r.y0 + r.y1) / 2 + 4, "start", 11, 0,
+                "#333333", "0");
+        fmt_num(num, sizeof num, -lim);
+        text_el(b, bx + bw + 5, r.y1, "start", 11, 0, "#333333", num);
+    }
 }
 
 static void render_panel(Buf *b, PlotPanel *pn, double cx, double cy,
@@ -409,22 +580,42 @@ static void render_panel(Buf *b, PlotPanel *pn, double cx, double cy,
         if (pn->items[j].type == IT_HEATMAP) has_heat = 1;
         if (pn->items[j].type == IT_DIVERGING) has_div = 1;
     }
+    int header = pn->header >= 0 ? pn->header : fig->panel_header;
     double ml = has_heat || has_div ? 72 : 58;
     double mr = pn->legend ? 24 : 78;      /* room for direct labels */
-    double mt = 34, mb = 44;
+    double mt = header ? 46 : 34, mb = 44;
     Rect r = {cx + ml, cy + mt, cx + cw - mr, cy + ch - mb};
     if (r.x1 - r.x0 < 40) r.x1 = r.x0 + 40;
     if (r.y1 - r.y0 < 40) r.y1 = r.y0 + 40;
 
     /* panel letter + title */
-    char head[512];
-    if (fig->npanels > 1)
-        snprintf(head, sizeof head, "%c \xC2\xB7 %s", 'a' + pn->index,
-                 pn->title ? pn->title : "");
-    else
-        snprintf(head, sizeof head, "%s", pn->title ? pn->title : "");
-    if (head[0])
-        text_el(b, cx + 8, cy + 20, "start", 14, 1, "#1A1A1A", head);
+    if (header) {
+        /* journal style: pale header bar, circular letter badge */
+        const char *accent = fig->cat_pal != PLOT_CAT_NONE
+            ? plot_categorical_color(fig->cat_pal, 0)
+            : plot_palette_color(fig->pal, 1);
+        char bar[16], badge[16];
+        tint_color(accent, 0.88, bar, sizeof bar);
+        tint_color(accent, 0.55, badge, sizeof badge);
+        buf_fmt(b, "<rect class=\"panel-header\" x=\"%.1f\" y=\"%.1f\" width=\"%.1f\" height=\"30\" rx=\"6\" fill=\"%s\"/>\n",
+                cx + 4, cy + 4, cw - 8, bar);
+        buf_fmt(b, "<circle class=\"panel-badge\" cx=\"%.1f\" cy=\"%.1f\" r=\"10\" fill=\"%s\"/>\n",
+                cx + 22, cy + 19, badge);
+        char letter[2] = {(char)('A' + (pn->index % 26)), 0};
+        text_el(b, cx + 22, cy + 24, "middle", 13, 1, "#1A1A1A", letter);
+        if (pn->title)
+            text_el(b, cx + 40, cy + 24, "start", 14, 1, "#1A1A1A",
+                    pn->title);
+    } else {
+        char head[512];
+        if (fig->npanels > 1)
+            snprintf(head, sizeof head, "%c \xC2\xB7 %s", 'a' + pn->index,
+                     pn->title ? pn->title : "");
+        else
+            snprintf(head, sizeof head, "%s", pn->title ? pn->title : "");
+        if (head[0])
+            text_el(b, cx + 8, cy + 20, "start", 14, 1, "#1A1A1A", head);
+    }
 
     if (has_heat) {
         for (int j = 0; j < pn->nitems; j++)
@@ -495,7 +686,7 @@ static void render_panel(Buf *b, PlotPanel *pn, double cx, double cy,
     int series_idx = 0;
     for (int j = 0; j < pn->nitems; j++) {
         Item *it = &pn->items[j];
-        const char *col = plot_palette_color(fig->pal, it->color);
+        const char *col = series_color(fig, it->color, it->color_explicit);
         switch (it->type) {
         case IT_BAND: {
             buf_put(b, "<path d=\"");
@@ -547,7 +738,9 @@ static void render_panel(Buf *b, PlotPanel *pn, double cx, double cy,
             for (int i = 0; i < it->n; i++) {
                 double x = MX(i), y = MY(it->y[i]), y0 = MY(0);
                 buf_fmt(b, "<rect x=\"%.1f\" y=\"%.1f\" width=\"%.1f\" height=\"%.1f\" fill=\"%s\"/>\n",
-                        x - bw / 2, fmin(y, y0), bw, fabs(y0 - y), col);
+                        x - bw / 2, fmin(y, y0), bw, fabs(y0 - y),
+                        fig->cat_pal != PLOT_CAT_NONE
+                            ? plot_categorical_color(fig->cat_pal, i) : col);
                 fmt_num(num, sizeof num, it->y[i]);
                 text_el(b, x, (it->y[i] >= 0 ? y - 5 : y + 14), "middle",
                         11, 0, "#333333", num);
@@ -566,7 +759,9 @@ static void render_panel(Buf *b, PlotPanel *pn, double cx, double cy,
                     double y = MY(v), y0 = MY(0);
                     buf_fmt(b, "<rect x=\"%.1f\" y=\"%.1f\" width=\"%.1f\" height=\"%.1f\" fill=\"%s\"/>\n",
                             x, fmin(y, y0), bw * 0.92, fabs(y0 - y),
-                            plot_palette_color(fig->pal, s % 5));
+                            fig->cat_pal != PLOT_CAT_NONE
+                                ? plot_categorical_color(fig->cat_pal, s)
+                                : plot_palette_color(fig->pal, s % 5));
                 }
                 if (it->labels)
                     text_el(b, MX(i), r.y1 + 16, "middle", 11, 0, "#333333",
@@ -578,7 +773,9 @@ static void render_panel(Buf *b, PlotPanel *pn, double cx, double cy,
                     double v = it->y[s * it->n + it->n - 1];
                     text_el(b, MX(it->n - 1) + slot / 2 + 6, MY(v) + 4,
                             "start", 12, 1,
-                            plot_palette_color(fig->pal, s % 5),
+                            fig->cat_pal != PLOT_CAT_NONE
+                                ? plot_categorical_color(fig->cat_pal, s)
+                                : plot_palette_color(fig->pal, s % 5),
                             it->labels2[s]);
                 }
         } break;
@@ -636,26 +833,53 @@ static void render_panel(Buf *b, PlotPanel *pn, double cx, double cy,
                 for (int i = cnt - 1; i >= 0; i--)
                     if (s[i] <= q3 + 1.5 * iqr) { hi = s[i]; break; }
                 double x = MX(g);
-                buf_fmt(b, "<rect x=\"%.1f\" y=\"%.1f\" width=\"%.1f\" height=\"%.1f\" fill=\"%s\" fill-opacity=\"0.35\" stroke=\"%s\" stroke-width=\"1.4\"/>\n",
-                        x - bw / 2, MY(q3), bw, MY(q1) - MY(q3), col, col);
+                const char *gcol = fig->cat_pal != PLOT_CAT_NONE
+                    ? plot_categorical_color(fig->cat_pal, g) : col;
+                buf_fmt(b, "<rect x=\"%.1f\" y=\"%.1f\" width=\"%.1f\" height=\"%.1f\" fill=\"%s\" fill-opacity=\"%s\" stroke=\"%s\" stroke-width=\"1.4\"/>\n",
+                        x - bw / 2, MY(q3), bw, MY(q1) - MY(q3), gcol,
+                        fig->cat_pal != PLOT_CAT_NONE ? "0.85" : "0.35", gcol);
                 buf_fmt(b, "<line x1=\"%.1f\" y1=\"%.1f\" x2=\"%.1f\" y2=\"%.1f\" stroke=\"%s\" stroke-width=\"2\"/>\n",
-                        x - bw / 2, MY(med), x + bw / 2, MY(med), col);
+                        x - bw / 2, MY(med), x + bw / 2, MY(med), "#1A1A1A");
                 buf_fmt(b, "<line x1=\"%.1f\" y1=\"%.1f\" x2=\"%.1f\" y2=\"%.1f\" stroke=\"%s\"/>\n",
-                        x, MY(hi), x, MY(lo), col);
+                        x, MY(hi), x, MY(lo), gcol);
                 buf_fmt(b, "<line x1=\"%.1f\" y1=\"%.1f\" x2=\"%.1f\" y2=\"%.1f\" stroke=\"%s\"/>\n",
-                        x - bw / 4, MY(hi), x + bw / 4, MY(hi), col);
+                        x - bw / 4, MY(hi), x + bw / 4, MY(hi), gcol);
                 buf_fmt(b, "<line x1=\"%.1f\" y1=\"%.1f\" x2=\"%.1f\" y2=\"%.1f\" stroke=\"%s\"/>\n",
-                        x - bw / 4, MY(lo), x + bw / 4, MY(lo), col);
+                        x - bw / 4, MY(lo), x + bw / 4, MY(lo), gcol);
                 for (int i = 0; i < cnt; i++)
                     if (s[i] < lo || s[i] > hi)
                         buf_fmt(b, "<circle cx=\"%.1f\" cy=\"%.1f\" r=\"2.5\" fill=\"%s\"/>\n",
-                                x, MY(s[i]), col);
+                                x, MY(s[i]), gcol);
                 if (it->labels)
                     text_el(b, x, r.y1 + 16, "middle", 11, 0, "#333333",
                             it->labels[g]);
                 free(s);
                 off += cnt;
             }
+        } break;
+        case IT_DENSITY: {
+            double h = plot_kde_bandwidth(it->x, it->n);
+            double mn = 1e300, mx = -1e300;
+            for (int i = 0; i < it->n; i++) {
+                mn = fmin(mn, it->x[i]); mx = fmax(mx, it->x[i]);
+            }
+            double xa = mn - 3 * h, xb = mx + 3 * h;
+            enum { GRID = 160 };
+            double peak_x = xa, peak_y = 0;
+            buf_put(b, "<path class=\"density\" d=\"");
+            buf_fmt(b, "M%.1f,%.1f", MX(xa), MY(0));
+            for (int i = 0; i <= GRID; i++) {
+                double xv = xa + (xb - xa) * i / GRID;
+                double yv = plot_kde_eval(it->x, it->n, h, xv);
+                if (yv > peak_y) { peak_y = yv; peak_x = xv; }
+                buf_fmt(b, "L%.1f,%.1f", MX(xv), MY(yv));
+            }
+            buf_fmt(b, "L%.1f,%.1fZ\" fill=\"%s\" fill-opacity=\"0.28\" stroke=\"%s\" stroke-width=\"2\"/>\n",
+                    MX(xb), MY(0), col, col);
+            if (it->label && !pn->legend)
+                text_el(b, MX(peak_x), MY(peak_y) - 6, "middle", 12, 1,
+                        col, it->label);
+            series_idx++;
         } break;
         default: break;
         }
@@ -670,14 +894,16 @@ static void render_panel(Buf *b, PlotPanel *pn, double cx, double cy,
                 for (int s = 0; s < it->m; s++, row++) {
                     buf_fmt(b, "<rect x=\"%.1f\" y=\"%.1f\" width=\"14\" height=\"10\" fill=\"%s\"/>\n",
                             lx, ly + row * 18,
-                            plot_palette_color(fig->pal, s % 5));
+                            fig->cat_pal != PLOT_CAT_NONE
+                                ? plot_categorical_color(fig->cat_pal, s)
+                                : plot_palette_color(fig->pal, s % 5));
                     text_el(b, lx + 20, ly + row * 18 + 10, "start", 11, 0,
                             "#333333", it->labels2[s]);
                 }
             } else if (it->label) {
                 buf_fmt(b, "<line x1=\"%.1f\" y1=\"%.1f\" x2=\"%.1f\" y2=\"%.1f\" stroke=\"%s\" stroke-width=\"2.2\"/>\n",
                         lx, ly + row * 18 + 5, lx + 14, ly + row * 18 + 5,
-                        plot_palette_color(fig->pal, it->color));
+                        series_color(fig, it->color, it->color_explicit));
                 text_el(b, lx + 20, ly + row * 18 + 10, "start", 11, 0,
                         "#333333", it->label);
                 row++;

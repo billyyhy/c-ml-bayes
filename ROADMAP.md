@@ -25,8 +25,10 @@ is called done. No parity claims with scikit-learn / PyTorch / Stan.
 - **CI + benchmarks** — GitHub Actions runs all six test suites;
   benchmarks/ records baselines.
 - **libplot** — dependency-free SVG plotting (line/scatter/bar/
-  diverging/histogram/heatmap/errorbar/CI band/box, multi-panel,
-  log axes, scientific-figure palettes, direct labels).
+  diverging/histogram/density/heatmap sequential+diverging/
+  errorbar/CI band/box, multi-panel with optional journal panel
+  headers, log axes, sequential + categorical journal palettes,
+  direct labels).
 - **libml** — tensor autodiff (incl. exp/log/gather/scatter),
   NN/RNN/LSTM/GRU/transformer, classical ML (SVM/GP/GMM/NB/LDA/QDA/
   DBSCAN/isolation forest/t-SNE), CART/random forest/histogram GBM
