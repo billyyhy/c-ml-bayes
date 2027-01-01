@@ -2,6 +2,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 
 void quant_backtest_multi2_free(QuantMultiResult2 *r){
   if(!r) return;
@@ -303,23 +306,94 @@ static int run_window(const QuantBar *bars,int start,int len,int n_assets,
   return rc;
 }
 
+/* Thread-count resolution for the _mt sweep/walk-forward entry
+   points: n_threads <= 0 -> all cores, capped at n_params (more
+   threads than parameter sets cannot help).  OPENMP=0 -> 1. */
+static int sweep_resolve_threads(int n_threads,int n_params){
+#ifdef _OPENMP
+  int nt=n_threads<=0?omp_get_max_threads():n_threads;
+  if(nt>n_params) nt=n_params;
+  return nt<1?1:nt;
+#else
+  (void)n_threads; (void)n_params;
+  return 1;
+#endif
+}
+
+/* Run every param ctx on window [start,start+len), filling rows[p]
+   (sharpe/ann_return/max_drawdown/final_equity).  With nt>1 the
+   per-param backtests run concurrently -- caller guarantees strat
+   is thread-safe and ctxs are per-param (see quant_multi.h); rows
+   are written by index, so results are bitwise thread-count
+   invariant.  Returns 0 or the lowest-index failing param's code;
+   the serial path stops at the first failure (original semantics),
+   the parallel path may have filled later rows already. */
+static int run_params(const QuantBar *bars,int start,int len,int n_assets,
+                      const QuantMultiConfig2 *cfg,QuantMultiStrategy strat,
+                      void *const *ctxs,int n_params,int ppy,
+                      QuantSweepRow *rows,int nt){
+  if(nt<=1){
+    for(int p=0;p<n_params;p++){
+      QuantMultiResult2 r;
+      int rc=run_window(bars,start,len,n_assets,cfg,strat,ctxs[p],
+                        cfg->initial_cash,&r);
+      if(rc) return rc;
+      rows[p].final_equity=r.equity[len-1];
+      rc=equity_metrics(r.equity,len,ppy,&rows[p].sharpe,
+                        &rows[p].ann_return,&rows[p].max_drawdown);
+      quant_backtest_multi2_free(&r);
+      if(rc) return rc;
+    }
+    return 0;
+  }
+  int *rcs=malloc((size_t)n_params*sizeof(int));
+  if(!rcs) /* allocation failure: serial, same results */
+    return run_params(bars,start,len,n_assets,cfg,strat,ctxs,n_params,
+                      ppy,rows,1);
+#pragma omp parallel for schedule(dynamic,1) num_threads(nt)
+  for(int p=0;p<n_params;p++){
+    QuantMultiResult2 r;
+    int rc=run_window(bars,start,len,n_assets,cfg,strat,ctxs[p],
+                      cfg->initial_cash,&r);
+    if(!rc){
+      rows[p].final_equity=r.equity[len-1];
+      rc=equity_metrics(r.equity,len,ppy,&rows[p].sharpe,
+                        &rows[p].ann_return,&rows[p].max_drawdown);
+      quant_backtest_multi2_free(&r);
+    }
+    rcs[p]=rc;
+  }
+  int rc=0;
+  for(int p=0;p<n_params;p++) if(rcs[p]){ rc=rcs[p]; break; }
+  free(rcs);
+  return rc;
+}
+
+static int param_sweep_impl(const QuantBar *bars,int n_bars,int n_assets,
+                            const QuantMultiConfig2 *cfg,
+                            QuantMultiStrategy strat,void *const *ctxs,
+                            int n_params,QuantSweepRow *rows,int nt){
+  if(!bars||!cfg||!strat||!ctxs||!rows||n_params<=0) return -1;
+  int ppy=cfg->periods_per_year>0?cfg->periods_per_year:252;
+  return run_params(bars,0,n_bars,n_assets,cfg,strat,ctxs,n_params,ppy,
+                    rows,nt);
+}
+
 int quant_param_sweep(const QuantBar *bars,int n_bars,int n_assets,
                       const QuantMultiConfig2 *cfg,QuantMultiStrategy strat,
                       void *const *ctxs,int n_params,QuantSweepRow *rows){
-  if(!bars||!cfg||!strat||!ctxs||!rows||n_params<=0) return -1;
-  int ppy=cfg->periods_per_year>0?cfg->periods_per_year:252;
-  for(int p=0;p<n_params;p++){
-    QuantMultiResult2 r;
-    int rc=run_window(bars,0,n_bars,n_assets,cfg,strat,ctxs[p],
-                      cfg->initial_cash,&r);
-    if(rc) return rc;
-    rows[p].final_equity=r.equity[n_bars-1];
-    rc=equity_metrics(r.equity,n_bars,ppy,&rows[p].sharpe,
-                      &rows[p].ann_return,&rows[p].max_drawdown);
-    quant_backtest_multi2_free(&r);
-    if(rc) return rc;
-  }
-  return 0;
+  /* Sequential by design: callback thread-safety is the caller's
+     call -- see quant_param_sweep_mt to opt in. */
+  return param_sweep_impl(bars,n_bars,n_assets,cfg,strat,ctxs,n_params,
+                          rows,1);
+}
+
+int quant_param_sweep_mt(const QuantBar *bars,int n_bars,int n_assets,
+                         const QuantMultiConfig2 *cfg,
+                         QuantMultiStrategy strat,void *const *ctxs,
+                         int n_params,QuantSweepRow *rows,int n_threads){
+  return param_sweep_impl(bars,n_bars,n_assets,cfg,strat,ctxs,n_params,
+                          rows,sweep_resolve_threads(n_threads,n_params));
 }
 
 static double norm_cdf(double x){ return 0.5*erfc(-x/sqrt(2.0)); }
@@ -373,10 +447,11 @@ void quant_walk_forward_free(QuantWalkForwardResult *r){
   free(r->oos_equity); memset(r,0,sizeof(*r));
 }
 
-int quant_walk_forward(const QuantBar *bars,int n_bars,int n_assets,
-                       const QuantMultiConfig2 *cfg,QuantMultiStrategy strat,
-                       void *const *ctxs,int n_params,int train_len,
-                       int test_len,int step,QuantWalkForwardResult *out){
+static int walk_forward_impl(const QuantBar *bars,int n_bars,int n_assets,
+                             const QuantMultiConfig2 *cfg,
+                             QuantMultiStrategy strat,void *const *ctxs,
+                             int n_params,int train_len,int test_len,
+                             int step,QuantWalkForwardResult *out,int nt){
   if(!out) return -1;
   memset(out,0,sizeof(*out));
   if(!bars||!cfg||!strat||!ctxs||n_params<=0||train_len<2||test_len<1)
@@ -396,17 +471,11 @@ int quant_walk_forward(const QuantBar *bars,int n_bars,int n_assets,
   double cash=cfg->initial_cash, gap_sum=0;
   int fold=0, rc=0;
   for(int s=0;s+train_len+test_len<=n_bars;s+=step,fold++){
-    /* sweep on train window only */
-    for(int p=0;p<n_params;p++){
-      QuantMultiResult2 r;
-      rc=run_window(bars,s,train_len,n_assets,cfg,strat,ctxs[p],
-                    cfg->initial_cash,&r);
-      if(rc) break;
-      double ann,mdd;
-      rc=equity_metrics(r.equity,train_len,ppy,&rows[p].sharpe,&ann,&mdd);
-      quant_backtest_multi2_free(&r);
-      if(rc) break;
-    }
+    /* Sweep on train window only; parallel over params when nt>1.
+       Folds stay sequential: this fold's test run starts from the
+       stitched OOS cash left by the previous fold. */
+    rc=run_params(bars,s,train_len,n_assets,cfg,strat,ctxs,n_params,
+                  ppy,rows,nt);
     if(rc) break;
     int best=0;
     for(int p=1;p<n_params;p++) if(rows[p].sharpe>rows[best].sharpe) best=p;
@@ -447,4 +516,24 @@ int quant_walk_forward(const QuantBar *bars,int n_bars,int n_assets,
     }
   }
   return 0;
+}
+
+int quant_walk_forward(const QuantBar *bars,int n_bars,int n_assets,
+                       const QuantMultiConfig2 *cfg,QuantMultiStrategy strat,
+                       void *const *ctxs,int n_params,int train_len,
+                       int test_len,int step,QuantWalkForwardResult *out){
+  /* Sequential by design: callback thread-safety is the caller's
+     call -- see quant_walk_forward_mt to opt in. */
+  return walk_forward_impl(bars,n_bars,n_assets,cfg,strat,ctxs,n_params,
+                           train_len,test_len,step,out,1);
+}
+
+int quant_walk_forward_mt(const QuantBar *bars,int n_bars,int n_assets,
+                          const QuantMultiConfig2 *cfg,
+                          QuantMultiStrategy strat,void *const *ctxs,
+                          int n_params,int train_len,int test_len,int step,
+                          QuantWalkForwardResult *out,int n_threads){
+  return walk_forward_impl(bars,n_bars,n_assets,cfg,strat,ctxs,n_params,
+                           train_len,test_len,step,out,
+                           sweep_resolve_threads(n_threads,n_params));
 }

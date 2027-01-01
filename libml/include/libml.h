@@ -175,6 +175,27 @@ typedef struct {
     int min_samples_leaf;
     int max_features;     /* 0 = sqrt(d) classifier, d/3 regressor */
     int bootstrap;        /* 1 = bootstrap sample per tree */
+    int n_threads;        /* <=0 = all cores (default; old positional
+                           * initialisers zero-fill this field), 1 =
+                           * single-threaded, >1 = that many threads
+                           * (capped at the OpenMP maximum). Trees are
+                           * built in parallel; predict/proba are
+                           * row-parallel for large n. Results are
+                           * bitwise identical for any thread count:
+                           * each tree gets its own MlRng whose seed is
+                           * derived sequentially (splitmix64-style)
+                           * from the caller's rng before any parallel
+                           * work, and OOB votes / prediction sums are
+                           * accumulated per row in tree order.
+                           * NOTE (behaviour change): because of this
+                           * per-tree seed splitting, a forest fitted
+                           * with a given seed differs from forests
+                           * fitted by older versions that drew all
+                           * randomness from one sequential stream.
+                           * Same seed + same thread count (or any
+                           * thread count) still reproduces exactly.
+                           * With OPENMP=0 builds n_threads is ignored
+                           * (always 1 thread, same results). */
 } MlForestConfig;
 typedef struct MlForest MlForest;
 MlForest *ml_forest_classifier_fit(const double *X, const int *y, int n, int d,
@@ -217,6 +238,24 @@ typedef double (*MlCvScoreFn)(const int *train_idx, int n_train,
                               const int *test_idx, int n_test, void *ctx);
 double ml_cross_val_score(int n, const int *fold_id, int k,
                           MlCvScoreFn score_fn, void *ctx, double *scores_out);
+/* Parallel-over-folds variant: same semantics and bitwise-identical
+ * scores/mean as ml_cross_val_score (each fold writes only its own
+ * scores_out[f]; the mean is summed sequentially in fold order).
+ * n_threads <= 0 = all cores, 1 = sequential, >1 capped at the
+ * OpenMP maximum and at k. Each fold gets its own train/test index
+ * buffers. WARNING: score_fn and everything it touches via ctx must
+ * be thread-safe -- it may be called concurrently from several
+ * threads with the same ctx. In particular do not share one MlRng
+ * across folds (seed a per-fold rng inside score_fn, e.g. from the
+ * fold's first test index or a fixed per-fold seed), and if score_fn
+ * itself fits a parallel model (e.g. a forest with n_threads<=0),
+ * nested parallelism is off by default in OpenMP so the inner fit
+ * runs single-threaded; explicitly setting the inner n_threads=1
+ * avoids oversubscription surprises. With OPENMP=0 this is exactly
+ * the sequential version. */
+double ml_cross_val_score_mt(int n, const int *fold_id, int k,
+                             MlCvScoreFn score_fn, void *ctx,
+                             double *scores_out, int n_threads);
 
 /* ================= Metrics (Phase B additions) ================= */
 double ml_precision(const int *y_true, const int *y_pred, int n, int pos_label);

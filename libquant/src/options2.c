@@ -4,6 +4,9 @@
 #include "quant.h"
 #include <math.h>
 #include <stdlib.h>
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 
 static const double Q_PI = 3.14159265358979323846;
 static double ncdf(double x) { return 0.5 * erfc(-x / sqrt(2.0)); }
@@ -61,6 +64,34 @@ double quant_rng_normal(QuantRng *rng) {
   rng->spare = rad * sin(ang);
   rng->has_spare = 1;
   return rad * cos(ang);
+}
+
+/* ================= Monte Carlo multithreading =================
+   Antithetic pairs are split into FIXED blocks of MC_BLOCK_PAIRS,
+   independent of thread count.  Each block runs its own QuantRng
+   seeded splitmix64(seed + block_index); block partial sum/sumsq
+   are merged in block order.  Price and stderr are therefore
+   bitwise identical for any thread count (including the OPENMP=0
+   serial build).  This seed splitting means a given seed does NOT
+   reproduce the pre-multithreading single-stream draws; the
+   estimator's statistical properties are unchanged. */
+#define MC_BLOCK_PAIRS 1024
+static int mc_resolve_threads(int n_threads, long long work) {
+#ifdef _OPENMP
+  /* Below ~64k pair-steps the whole run is tens of microseconds;
+     thread wake-up would cost as much as it saves.  (Bitwise result
+     is unaffected either way: the block decomposition is fixed.) */
+  if (work < 65536) return 1;
+  if (n_threads <= 0) return omp_get_max_threads();
+  return n_threads;
+#else
+  (void)n_threads; (void)work;
+  return 1;
+#endif
+}
+static void mc_block_rng(QuantRng *rng, uint64_t seed, int blk) {
+  uint64_t st = seed + (uint64_t)blk;
+  quant_rng_seed(rng, splitmix64(&st));
 }
 
 /* ================= Binomial tree (CRR) ================= */
@@ -210,20 +241,13 @@ double quant_asian_geometric(double S, double K, double T, double r, double q,
   if (is_call) return exp(-r * T) * (F * ncdf(d1) - K * ncdf(d2));
   return exp(-r * T) * (K * ncdf(-d2) - F * ncdf(-d1));
 }
-double quant_asian_arithmetic_mc(double S, double K, double T, double r,
-                                 double q, double sigma, int is_call,
-                                 int n_paths, int n_steps, uint64_t seed,
-                                 double *stderr_out) {
-  if (stderr_out) *stderr_out = NAN;
-  if (!valid_common(S, K, T, sigma) || n_paths < 2 || n_steps <= 0) return NAN;
-  int n_pairs = n_paths / 2;
-  double dt = T / n_steps;
-  double drift = (r - q - 0.5 * sigma * sigma) * dt;
-  double vol = sigma * sqrt(dt);
+static void asian_block(double S, double K, int is_call, int n_steps,
+                        double drift, double vol, uint64_t seed, int blk,
+                        int lo, int hi, double *sum_out, double *sumsq_out) {
   QuantRng rng;
-  quant_rng_seed(&rng, seed);
+  mc_block_rng(&rng, seed, blk);
   double sum = 0.0, sumsq = 0.0;
-  for (int p = 0; p < n_pairs; p++) {
+  for (int p = lo; p < hi; p++) {
     double s_pos = S, s_neg = S, avg_pos = 0.0, avg_neg = 0.0;
     for (int i = 0; i < n_steps; i++) {
       double z = quant_rng_normal(&rng);
@@ -240,6 +264,48 @@ double quant_asian_arithmetic_mc(double S, double K, double T, double r,
     sum += sample;
     sumsq += sample * sample;
   }
+  *sum_out = sum;
+  *sumsq_out = sumsq;
+}
+double quant_asian_arithmetic_mc_mt(double S, double K, double T, double r,
+                                    double q, double sigma, int is_call,
+                                    int n_paths, int n_steps, uint64_t seed,
+                                    double *stderr_out, int n_threads) {
+  if (stderr_out) *stderr_out = NAN;
+  if (!valid_common(S, K, T, sigma) || n_paths < 2 || n_steps <= 0) return NAN;
+  int n_pairs = n_paths / 2;
+  double dt = T / n_steps;
+  double drift = (r - q - 0.5 * sigma * sigma) * dt;
+  double vol = sigma * sqrt(dt);
+  int nt = mc_resolve_threads(n_threads, (long long)n_pairs * n_steps);
+  (void)nt; /* used by the pragma; silences OPENMP=0 unused warning */
+  int n_blocks = (n_pairs + MC_BLOCK_PAIRS - 1) / MC_BLOCK_PAIRS;
+  double sum = 0.0, sumsq = 0.0;
+  double *partial = (double *)malloc(2 * (size_t)n_blocks * sizeof(double));
+  if (partial) {
+#pragma omp parallel for schedule(static) num_threads(nt) if(nt > 1 && n_blocks > 1)
+    for (int blk = 0; blk < n_blocks; blk++) {
+      int lo = blk * MC_BLOCK_PAIRS;
+      int hi = lo + MC_BLOCK_PAIRS < n_pairs ? lo + MC_BLOCK_PAIRS : n_pairs;
+      asian_block(S, K, is_call, n_steps, drift, vol, seed, blk, lo, hi,
+                  &partial[2 * blk], &partial[2 * blk + 1]);
+    }
+    for (int blk = 0; blk < n_blocks; blk++) { /* merge in block order */
+      sum += partial[2 * blk];
+      sumsq += partial[2 * blk + 1];
+    }
+    free(partial);
+  } else { /* allocation failure: same blocks, same order, serially */
+    for (int blk = 0; blk < n_blocks; blk++) {
+      int lo = blk * MC_BLOCK_PAIRS;
+      int hi = lo + MC_BLOCK_PAIRS < n_pairs ? lo + MC_BLOCK_PAIRS : n_pairs;
+      double bs, bss;
+      asian_block(S, K, is_call, n_steps, drift, vol, seed, blk, lo, hi,
+                  &bs, &bss);
+      sum += bs;
+      sumsq += bss;
+    }
+  }
   double mean = sum / n_pairs;
   double disc = exp(-r * T);
   if (stderr_out && n_pairs > 1) {
@@ -248,6 +314,14 @@ double quant_asian_arithmetic_mc(double S, double K, double T, double r,
     *stderr_out = disc * sqrt(var / n_pairs);
   }
   return disc * mean;
+}
+double quant_asian_arithmetic_mc(double S, double K, double T, double r,
+                                 double q, double sigma, int is_call,
+                                 int n_paths, int n_steps, uint64_t seed,
+                                 double *stderr_out) {
+  /* Pure computation, no callbacks: parallel by default. */
+  return quant_asian_arithmetic_mc_mt(S, K, T, r, q, sigma, is_call,
+                                      n_paths, n_steps, seed, stderr_out, 0);
 }
 
 /* ================= Lookback (fixed strike, GSG) & digital ================= */
@@ -524,26 +598,16 @@ int quant_svi_check_calendar(const QuantSVIParams *params, const double *T,
 }
 
 /* ================= Heston Monte Carlo ================= */
-double quant_heston_call_mc(double S, double K, double T, double r, double q,
-                            double v0, double kappa, double theta, double xi,
-                            double rho, int n_paths, int n_steps,
-                            uint64_t seed, double *stderr_out) {
-  if (stderr_out) *stderr_out = NAN;
-  if (!(S > 0.0) || !(K > 0.0) || !(T >= 0.0) || !(v0 >= 0.0) ||
-      !(kappa >= 0.0) || !(theta >= 0.0) || !(xi >= 0.0) ||
-      fabs(rho) > 1.0 || n_paths < 2 || n_steps <= 0) return NAN;
-  if (T == 0.0) {
-    if (stderr_out) *stderr_out = 0.0;
-    return fmax(S - K, 0.0);
-  }
-  int n_pairs = n_paths / 2;
-  double dt = T / n_steps;
-  double sqrt_dt = sqrt(dt);
-  double rho_perp = sqrt(fmax(0.0, 1.0 - rho * rho));
+static void heston_block(double S, double K, double r, double q,
+                         double v0, double kappa, double theta, double xi,
+                         double rho, double rho_perp, int n_steps,
+                         double dt, double sqrt_dt, uint64_t seed, int blk,
+                         int lo, int hi, double *sum_out,
+                         double *sumsq_out) {
   QuantRng rng;
-  quant_rng_seed(&rng, seed);
+  mc_block_rng(&rng, seed, blk);
   double sum = 0.0, sumsq = 0.0;
-  for (int p = 0; p < n_pairs; p++) {
+  for (int p = lo; p < hi; p++) {
     double lnS[2] = {log(S), log(S)};
     double v[2] = {v0, v0};
     for (int i = 0; i < n_steps; i++) {
@@ -564,6 +628,56 @@ double quant_heston_call_mc(double S, double K, double T, double r, double q,
     sum += sample;
     sumsq += sample * sample;
   }
+  *sum_out = sum;
+  *sumsq_out = sumsq;
+}
+double quant_heston_call_mc_mt(double S, double K, double T, double r,
+                               double q, double v0, double kappa,
+                               double theta, double xi, double rho,
+                               int n_paths, int n_steps, uint64_t seed,
+                               double *stderr_out, int n_threads) {
+  if (stderr_out) *stderr_out = NAN;
+  if (!(S > 0.0) || !(K > 0.0) || !(T >= 0.0) || !(v0 >= 0.0) ||
+      !(kappa >= 0.0) || !(theta >= 0.0) || !(xi >= 0.0) ||
+      fabs(rho) > 1.0 || n_paths < 2 || n_steps <= 0) return NAN;
+  if (T == 0.0) {
+    if (stderr_out) *stderr_out = 0.0;
+    return fmax(S - K, 0.0);
+  }
+  int n_pairs = n_paths / 2;
+  double dt = T / n_steps;
+  double sqrt_dt = sqrt(dt);
+  double rho_perp = sqrt(fmax(0.0, 1.0 - rho * rho));
+  int nt = mc_resolve_threads(n_threads, (long long)n_pairs * n_steps);
+  (void)nt; /* used by the pragma; silences OPENMP=0 unused warning */
+  int n_blocks = (n_pairs + MC_BLOCK_PAIRS - 1) / MC_BLOCK_PAIRS;
+  double sum = 0.0, sumsq = 0.0;
+  double *partial = (double *)malloc(2 * (size_t)n_blocks * sizeof(double));
+  if (partial) {
+#pragma omp parallel for schedule(static) num_threads(nt) if(nt > 1 && n_blocks > 1)
+    for (int blk = 0; blk < n_blocks; blk++) {
+      int lo = blk * MC_BLOCK_PAIRS;
+      int hi = lo + MC_BLOCK_PAIRS < n_pairs ? lo + MC_BLOCK_PAIRS : n_pairs;
+      heston_block(S, K, r, q, v0, kappa, theta, xi, rho, rho_perp,
+                   n_steps, dt, sqrt_dt, seed, blk, lo, hi,
+                   &partial[2 * blk], &partial[2 * blk + 1]);
+    }
+    for (int blk = 0; blk < n_blocks; blk++) { /* merge in block order */
+      sum += partial[2 * blk];
+      sumsq += partial[2 * blk + 1];
+    }
+    free(partial);
+  } else { /* allocation failure: same blocks, same order, serially */
+    for (int blk = 0; blk < n_blocks; blk++) {
+      int lo = blk * MC_BLOCK_PAIRS;
+      int hi = lo + MC_BLOCK_PAIRS < n_pairs ? lo + MC_BLOCK_PAIRS : n_pairs;
+      double bs, bss;
+      heston_block(S, K, r, q, v0, kappa, theta, xi, rho, rho_perp,
+                   n_steps, dt, sqrt_dt, seed, blk, lo, hi, &bs, &bss);
+      sum += bs;
+      sumsq += bss;
+    }
+  }
   double mean = sum / n_pairs;
   double disc = exp(-r * T);
   if (stderr_out && n_pairs > 1) {
@@ -572,6 +686,14 @@ double quant_heston_call_mc(double S, double K, double T, double r, double q,
     *stderr_out = disc * sqrt(var / n_pairs);
   }
   return disc * mean;
+}
+double quant_heston_call_mc(double S, double K, double T, double r, double q,
+                            double v0, double kappa, double theta, double xi,
+                            double rho, int n_paths, int n_steps,
+                            uint64_t seed, double *stderr_out) {
+  /* Pure computation, no callbacks: parallel by default. */
+  return quant_heston_call_mc_mt(S, K, T, r, q, v0, kappa, theta, xi, rho,
+                                 n_paths, n_steps, seed, stderr_out, 0);
 }
 
 /* ================= Merton jump-diffusion ================= */

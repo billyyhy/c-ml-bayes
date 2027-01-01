@@ -46,6 +46,26 @@ void quant_bs_batch_arrays(const double *S,const double *K,const double *T,
                            const double *r,const double *q,
                            const double *sigma,const int *is_call,
                            double *out,int n);
+/* Multithreaded variants (OpenMP when built with OPENMP=1, the default;
+   OPENMP=0 builds run them single-threaded).  n_threads <= 0 uses all
+   available cores (omp_get_max_threads, so OMP_NUM_THREADS applies),
+   n_threads == 1 is single-threaded.  The plain functions above are
+   exactly the _mt versions with n_threads <= 0: batch pricing is a
+   pure function of its inputs (no callbacks, no shared state), so it
+   parallelises by default.  Below n = 32768 elements no threads are
+   spawned regardless of n_threads -- at ~8 ns/element that is
+   ~0.27 ms of serial work, and OpenMP team wake-up (tens of us on
+   dedicated cores, up to ~1 ms on shared/quota VMs) would eat the
+   gain; force n_threads=1 for medium batches on such machines.  Each element is computed independently
+   with the same arithmetic, so results are bitwise identical for any
+   thread count (and to the pre-OpenMP single-threaded version). */
+void quant_bs_batch_strikes_mt(const double *K,int n,double S,double T,
+                               double r,double q,double sigma,int is_call,
+                               double *out,int n_threads);
+void quant_bs_batch_arrays_mt(const double *S,const double *K,const double *T,
+                              const double *r,const double *q,
+                              const double *sigma,const int *is_call,
+                              double *out,int n,int n_threads);
 void quant_bs_greeks(double S,double K,double T,double r,double q,double sigma,int is_call,QuantGreeks *g);
 /* Implied vol. Returns 0 ok, -1 no solution (price outside arbitrage bounds). */
 int quant_implied_vol(double price,double S,double K,double T,double r,double q,int is_call,double *sigma_out);

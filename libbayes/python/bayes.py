@@ -19,7 +19,8 @@ class _NutsConfig(ctypes.Structure):
                 ("warmup", ctypes.c_int), ("draws", ctypes.c_int),
                 ("max_treedepth", ctypes.c_int),
                 ("target_accept", ctypes.c_double),
-                ("seed", ctypes.c_ulonglong), ("dense_mass", ctypes.c_int)]
+                ("seed", ctypes.c_ulonglong), ("dense_mass", ctypes.c_int),
+                ("n_threads", ctypes.c_int)]
 
 class _NutsResult(ctypes.Structure):
     _fields_ = [("draws", ctypes.POINTER(ctypes.c_double)),
@@ -35,9 +36,19 @@ _lib.bayes_rhat.argtypes = [ctypes.POINTER(ctypes.c_double)] + [ctypes.c_int]*3 
 _lib.bayes_ess.argtypes = _lib.bayes_rhat.argtypes
 
 def nuts_sample(logpost, dim, chains=4, warmup=1000, draws=1000,
-                target_accept=0.8, seed=2027, dense_mass=False, init=None):
+                target_accept=0.8, seed=2027, dense_mass=False, init=None,
+                n_threads=1):
     """Returns dict: draws (chains,draws,dim), accept_rate, step_size,
-    divergences, treedepth_hits, rhat (dim,), ess (dim,)."""
+    divergences, treedepth_hits, rhat (dim,), ess (dim,).
+
+    n_threads must be 1: the logpost is a Python callback and cannot be
+    called concurrently from several C threads. For parallel chains use
+    nuts_sample_model / nuts_sample_hier_logistic (logpost in C)."""
+    if n_threads > 1:
+        raise ValueError(
+            "n_threads>1 is not supported for a Python logpost callback "
+            "(not thread-safe); use nuts_sample_model or "
+            "nuts_sample_hier_logistic for parallel chains")
     def _cb(theta_p, grad_p, _ctx):
         theta = np.ctypeslib.as_array(theta_p, shape=(dim,)).copy()
         lp, grad = logpost(theta)
@@ -45,7 +56,7 @@ def nuts_sample(logpost, dim, chains=4, warmup=1000, draws=1000,
         return float(lp)
     cb = _LOGPOST(_cb)
     cfg = _NutsConfig(dim, chains, warmup, draws, 10, target_accept,
-                      seed, 1 if dense_mass else 0)
+                      seed, 1 if dense_mass else 0, 1)
     res = _NutsResult()
     init_p = None
     if init is not None:
@@ -80,8 +91,13 @@ class _HierLogistic(ctypes.Structure):
                 ("n", ctypes.c_int), ("G", ctypes.c_int), ("P", ctypes.c_int)]
 
 def nuts_sample_hier_logistic(y, t_idx, X, chains=4, warmup=1000, draws=500,
-                              target_accept=0.9, seed=2027):
-    """Built-in C logpost (no Python callback): ~100x faster than callback."""
+                              target_accept=0.9, seed=2027, n_threads=0):
+    """Built-in C logpost (no Python callback): ~100x faster than callback.
+
+    n_threads: 0 (default) = all cores, 1 = sequential, >1 = that many
+    chains in parallel. The C logpost only reads the data arrays, so
+    parallel chains are safe; draws are identical for any thread count
+    (per-chain seed splitting). In an OPENMP=0 build it is ignored."""
     y = np.ascontiguousarray(y, dtype=np.float64)
     t_idx = np.ascontiguousarray(t_idx, dtype=np.int32)
     X = np.ascontiguousarray(X, dtype=np.float64)
@@ -90,7 +106,10 @@ def nuts_sample_hier_logistic(y, t_idx, X, chains=4, warmup=1000, draws=500,
                         t_idx.ctypes.data_as(ctypes.POINTER(ctypes.c_int)),
                         X.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
                         n, G, P)
-    cfg = _NutsConfig(dim, chains, warmup, draws, 10, target_accept, seed, 1)
+    # Generic C entry point treats n_threads<=0 as sequential (opt-in),
+    # so translate the Python-level 0 = all cores here.
+    nt = n_threads if n_threads > 0 else (os.cpu_count() or 1)
+    cfg = _NutsConfig(dim, chains, warmup, draws, 10, target_accept, seed, 1, nt)
     res = _NutsResult()
     rc = _lib.bayes_nuts_sample(_lib.bayes_hier_logistic_logpost,
                                 ctypes.byref(ctx), ctypes.byref(cfg), None,
@@ -268,13 +287,16 @@ def _collect_nuts(res, chains, draws, dim):
 
 def nuts_sample_model(family, y, X, groups=None, prior_sd=2.5, chains=4,
                       warmup=1000, draws=1000, target_accept=0.8, seed=2027,
-                      dense_mass=False, init=None):
+                      dense_mass=False, init=None, n_threads=0):
     """NUTS with the logpost entirely in C (no per-step Python callback).
 
     family: 'logistic' | 'poisson' | 'linear' | 'negbin' | 'robust_t' |
             'hier_logistic'. y: (n,), X: (n,P) (include intercept column).
     groups: (n,) int group index, hier_logistic only (required there).
-    Returns the same dict as nuts_sample: draws (chains,draws,dim),
+    n_threads: 0 (default) = all cores, 1 = sequential, >1 = that many
+    chains in parallel (each chain gets its own model clone in C;
+    draws are identical for any thread count). Ignored in OPENMP=0
+    builds. Returns the same dict as nuts_sample: draws (chains,draws,dim),
     accept_rate, step_size, divergences, treedepth_hits, rhat, ess.
     """
     if family not in _BATCH_FAMILIES:
@@ -319,7 +341,7 @@ def nuts_sample_model(family, y, X, groups=None, prior_sd=2.5, chains=4,
             init_p = init_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_double))
         # dim field is ignored/overwritten by bayes_nuts_sample_batch.
         cfg = _NutsConfig(0, chains, warmup, draws, 10, target_accept,
-                          seed, 1 if dense_mass else 0)
+                          seed, 1 if dense_mass else 0, n_threads)
         res = _NutsResult()
         rc = _lib.bayes_nuts_sample_batch(model, ctypes.byref(cfg), init_p,
                                           ctypes.byref(res))

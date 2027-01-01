@@ -11,8 +11,8 @@ bindings where they earn their keep.
 
 The name is the priority order: **Bayes first** — `libbayes` is a
 complete Bayesian workflow, not just a sampler. Every library
-depends only on `libm`: no BLAS, no GPU, no build system beyond
-`make`. Run `make test` in any directory and the suite re-derives
+depends only on `libm` plus optional OpenMP (`make OPENMP=0` for a
+pure-libm build): no BLAS, no GPU, no build system beyond `make`. Run `make test` in any directory and the suite re-derives
 the numbers quoted here.
 
 **Architecture principle:** Python for daily operations and glue; C
@@ -32,12 +32,12 @@ See [docs/01-why-c.md](docs/01-why-c.md).
 
 | Library | What it does | Python |
 |---|---|---|
-| [`libbayes/`](libbayes/) | **Bayesian inference (flagship).** Autodiff; NUTS/HMC, MH, slice, Gibbs; ADVI, Laplace, simplified Pathfinder; GLM / robust-t / state-space / GP / mixture models; PSIS-LOO, WAIC, PPC, E-BFMI; SBC harness; transforms, MVN/LKJ, R-hat/ESS | Yes |
+| [`libbayes/`](libbayes/) | **Bayesian inference (flagship).** Autodiff; NUTS/HMC, MH, slice, Gibbs; ADVI, Laplace, simplified Pathfinder; GLM / robust-t / state-space / GP / mixture models; PSIS-LOO, WAIC, PPC, E-BFMI; SBC harness; transforms, MVN/LKJ, R-hat/ESS; parallel chains/SBC (OpenMP) | Yes |
 | [`libml/`](libml/) | Tensor autodiff; NN/conv/attention/RNN/LSTM/GRU/transformer; classical ML (SVM, GP, GMM, naive Bayes, LDA/QDA, DBSCAN, isolation forest, t-SNE, k-means, PCA); CART / random forest / histogram GBM (XGBoost/LightGBM/CatBoost-style, native NaN + categorical, GOSS, EFB, OpenMP); preprocessing, pipelines, hyperparameter search; serialization; ONNX export | Yes |
 | [`librl/`](librl/) | Bandits, MDP dynamic programming, tabular TD, DQN/A2C/PPO, DDPG/TD3/SAC; gridworld, cliff walking, CartPole, Pendulum, LQR with analytic ground truth | Not yet |
-| [`libquant/`](libquant/) | Vanilla + exotic options, SVI vol surface, Heston/Merton/VG, Fourier pricing (COS/Carr-Madan/Lewis); metrics; single/multi-asset no-lookahead backtest; mean-variance + risk parity; algo core (Almgren-Chriss, Avellaneda-Stoikov, Kelly, VaR/ES) | Yes |
-| [`libts/`](libts/) | ACF/PACF, AR/ARMA, GARCH(1,1), Kalman filter/smoother, ADF test, forecasts with prediction intervals | Not yet |
-| [`libstats/`](libstats/) | Kaplan–Meier + CIs, log-rank, Cox PH (Efron ties, Breslow baseline), Weibull/lognormal censored MLE, R(t)/h(t)/mean life | Not yet |
+| [`libquant/`](libquant/) | Vanilla + exotic options, SVI vol surface, Heston/Merton/VG, Fourier pricing (COS/Carr-Madan/Lewis); metrics; single/multi-asset no-lookahead backtest; mean-variance + risk parity; algo core (Almgren-Chriss, Avellaneda-Stoikov, Kelly, VaR/ES); parallel batch pricing/MC/sweep (OpenMP) | Yes |
+| [`libts/`](libts/) | ACF/PACF, AR/ARMA, GARCH(1,1), Kalman filter/smoother, ADF test, forecasts with prediction intervals, block bootstrap (OpenMP) | Not yet |
+| [`libstats/`](libstats/) | Kaplan–Meier + CIs, log-rank, Cox PH (Efron ties, Breslow baseline), Weibull/lognormal censored MLE, R(t)/h(t)/mean life, bootstrap SE/CI (OpenMP) | Not yet |
 | [`libplot/`](libplot/) | SVG plotting: line/scatter/bar/diverging/histogram/KDE density/heatmap/error bars/CI bands/box; multi-panel, log axes, sequential + categorical journal palettes, direct labels | C API |
 
 ![Six-panel journal-style figure produced by libplot (NPG palette, panel headers, illustrative data)](libplot/examples/journal_panels.svg)
@@ -67,6 +67,16 @@ make -C libml    test
 CI runs exactly these suites on every push. Makefiles default to
 `-O3 -march=native`; for a portable build override `CFLAGS`, as CI
 does: `make -C libbayes test CFLAGS="-O2 -Wall -Wextra -Iinclude"`.
+
+Multithreading (OpenMP, on by default in libbayes/libml/libquant/
+libts/libstats; `make OPENMP=0` after `make clean` for pure libm):
+chains, SBC/bootstrap replications, forest trees, CV folds, batch
+pricing, Monte Carlo blocks and parameter sweeps run in parallel
+with per-unit seed splitting, so results are bitwise identical at
+any thread count. Callback-based entry points stay single-threaded
+by default (opt-in `_mt` variants require thread-safe callbacks).
+On CPU-quota-limited containers set `OMP_WAIT_POLICY=PASSIVE` —
+the default spin-wait can make parallel runs slower than serial.
 
 Python example (build the shared library first — `make -C libbayes
 test` does):
@@ -299,7 +309,7 @@ MIT. See [LICENSE](LICENSE).
 
 ## 中文摘要
 
-七個零依賴 C library（只用 `libm`），由零砌起、逐層用已知答案驗證：
+七個零依賴 C library（只用 `libm`，OpenMP 可選，`OPENMP=0` 純 libm），由零砌起、逐層用已知答案驗證：
 Python 做日常運作同膠水，C 做重運算；先 profile 後優化；唔聲稱同
 scikit-learn／PyTorch／Stan 平起平坐，邊界老實寫明。
 
@@ -331,6 +341,11 @@ scikit-learn／PyTorch／Stan 平起平坐，邊界老實寫明。
 - **libplot**：零依賴 SVG 繪圖，sequential 色階＋八套 categorical
   期刊 palette（ggsci 公開色值）、KDE density、diverging heatmap、
   journal panel header、直接標籤。限制：靜態 SVG、無 PNG 輸出。
+
+多線程：chains、SBC/bootstrap reps、forest、CV folds、batch 定價、
+MC blocks、param sweep 並行，seed 分流令結果同線程數無關 bitwise
+一致；callback 入口預設單線程。容器 CPU quota 受限時 set
+`OMP_WAIT_POLICY=PASSIVE`。
 
 驗證文化：gradient 對 finite difference、exact 對照、SBC、coverage
 實測、參數回收、全部 seed 報告、失敗唔掩飾。CI 每次 push 跑晒七個

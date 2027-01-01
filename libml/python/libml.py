@@ -29,7 +29,7 @@ class _TreeConfig(ctypes.Structure):
 class _ForestConfig(ctypes.Structure):
     _fields_ = [("n_estimators", ctypes.c_int), ("max_depth", ctypes.c_int),
                 ("min_samples_leaf", ctypes.c_int), ("max_features", ctypes.c_int),
-                ("bootstrap", ctypes.c_int)]
+                ("bootstrap", ctypes.c_int), ("n_threads", ctypes.c_int)]
 
 class _GbmConfig(ctypes.Structure):
     _fields_ = [("n_estimators", ctypes.c_int), ("learning_rate", ctypes.c_double),
@@ -193,9 +193,14 @@ class DecisionTreeRegressor(_HandleModel):
 class RandomForestClassifier(_HandleModel):
     _free = "ml_forest_free"
     def __init__(self, n_estimators=100, max_depth=-1, min_samples_leaf=1,
-                 max_features=0, bootstrap=True, seed=2027):
+                 max_features=0, bootstrap=True, seed=2027, n_threads=0):
+        # n_threads: 0 = all cores (default), 1 = single-threaded.
+        # Results are bitwise identical for any thread count (per-tree
+        # seed splitting in C); note the same seed gives a different
+        # forest than older single-stream versions.
         self.cfg = _ForestConfig(n_estimators, max_depth, min_samples_leaf,
-                                 max_features, 1 if bootstrap else 0); self.seed = seed
+                                 max_features, 1 if bootstrap else 0,
+                                 n_threads); self.seed = seed
     def fit(self, X, y):
         X = _X(X); y = np.ascontiguousarray(y, dtype=np.int32)
         self._ncls = int(y.max())+1; rng = _rng(self.seed)
@@ -212,9 +217,13 @@ class RandomForestClassifier(_HandleModel):
 class RandomForestRegressor(_HandleModel):
     _free = "ml_forest_free"
     def __init__(self, n_estimators=100, max_depth=-1, min_samples_leaf=1,
-                 max_features=0, bootstrap=True, seed=2027):
+                 max_features=0, bootstrap=True, seed=2027, n_threads=0):
+        # n_threads: 0 = all cores (default), 1 = single-threaded;
+        # results bitwise identical for any thread count (see
+        # RandomForestClassifier note on seed splitting).
         self.cfg = _ForestConfig(n_estimators, max_depth, min_samples_leaf,
-                                 max_features, 1 if bootstrap else 0); self.seed = seed
+                                 max_features, 1 if bootstrap else 0,
+                                 n_threads); self.seed = seed
     def fit(self, X, y):
         X = _X(X); y = np.ascontiguousarray(y, dtype=np.float64); rng = _rng(self.seed)
         self._h = _lib.ml_forest_regressor_fit(_dp(X), _dp(y), X.shape[0], X.shape[1],
@@ -359,7 +368,15 @@ def kfold_indices(n, k=5, shuffle=True, seed=2027, y=None):
     return [(np.where(fold != f)[0], np.where(fold == f)[0]) for f in range(k)]
 
 def cross_val_score(make_estimator, X, y, cv=5, seed=2027, stratified=False):
-    """make_estimator: callable returning a fresh estimator with fit/score."""
+    """make_estimator: callable returning a fresh estimator with fit/score.
+
+    Deliberately sequential: estimators are arbitrary Python objects
+    and are not assumed thread-safe, so folds are NOT parallelised
+    here. (The C ml_cross_val_score_mt parallelises over folds for
+    thread-safe C score functions; a parallel forest inside each fold
+    -- RandomForest*(n_threads=0) -- is the safe way to use cores
+    from Python.)
+    """
     X, y = _X(X), np.asarray(y)
     folds = kfold_indices(len(y), cv, seed=seed, y=y if stratified else None)
     scores = []

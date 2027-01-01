@@ -1,4 +1,7 @@
 #include "libml.h"
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
@@ -30,17 +33,41 @@ void ml_stratified_kfold(const int *y, int n, int k, MlRng *rng, int *fold_id){
 }
 double ml_cross_val_score(int n, const int *fold_id, int k,
                           MlCvScoreFn score_fn, void *ctx, double *scores_out){
-    int *train = malloc(n*sizeof(int)), *test = malloc(n*sizeof(int));
-    double sum = 0;
+    return ml_cross_val_score_mt(n, fold_id, k, score_fn, ctx, scores_out, 1);
+}
+/* Parallel over folds. Each fold allocates its own train/test
+ * buffers and writes only scores_out[f]; the mean is summed
+ * sequentially in fold order afterwards, so scores and mean are
+ * bitwise identical to the sequential version (provided score_fn
+ * itself is deterministic and thread-safe -- see header). */
+double ml_cross_val_score_mt(int n, const int *fold_id, int k,
+                             MlCvScoreFn score_fn, void *ctx,
+                             double *scores_out, int n_threads){
+    double *scores = scores_out ? scores_out
+                                : malloc((size_t)k*sizeof(double));
+    int nt = 1;
+#ifdef _OPENMP
+    int mx = omp_get_max_threads();
+    nt = n_threads <= 0 ? mx : (n_threads < mx ? n_threads : mx);
+    if (nt > k) nt = k;
+    if (nt < 1) nt = 1;
+#else
+    (void)n_threads; (void)nt;
+#endif
+#ifdef _OPENMP
+#pragma omp parallel for schedule(dynamic, 1) num_threads(nt)
+#endif
     for (int f = 0; f < k; f++){
+        int *train = malloc(n*sizeof(int)), *test = malloc(n*sizeof(int));
         int ntr = 0, nte = 0;
         for (int i = 0; i < n; i++)
             if (fold_id[i] == f) test[nte++] = i; else train[ntr++] = i;
-        double s = score_fn(train, ntr, test, nte, ctx);
-        if (scores_out) scores_out[f] = s;
-        sum += s;
+        scores[f] = score_fn(train, ntr, test, nte, ctx);
+        free(train); free(test);
     }
-    free(train); free(test);
+    double sum = 0;
+    for (int f = 0; f < k; f++) sum += scores[f];
+    if (!scores_out) free(scores);
     return sum/k;
 }
 

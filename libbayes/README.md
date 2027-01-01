@@ -1,6 +1,6 @@
 # libbayes
 
-自家 C Bayesian inference library，零依賴（只用 libm），俾欣欣研究用。
+自家 C Bayesian inference library，零依賴（只用 libm；OpenMP 可選，`OPENMP=0` 移除），俾欣欣研究用。
 唔係 Stan 替代品：每一層用已知 posterior／理論值驗證，先至算完成。
 
 ## Phase 1（2027-01-01 完成）
@@ -139,7 +139,63 @@ logpost+gradient 全 C，Python 只入 data、出 draws。
   ESS/s 反超約 2.1–2.7x（wall time 仍長過 HMC，因為 NUTS 出多約 5x ESS）。
   dense_mass=True：12.7s、ESS/s≈91。單次 logpost eval ~21us
   （scalar 版 ~160us），NUTS 時間由 eval 數（~120/iteration）主導。
-- 限制：model 非 thread-safe（scratch 喺 model 入面，一 thread 一個
-  model；chains 順序跑）；-ffast-math 只影響 models_batch.c，
+- 限制：單一 model 唔可以俾多個 thread 同時 call `bayes_batch_logpost`
+  （scratch 喺 model 入面，一 thread 一個 model）；經
+  `bayes_nuts_sample_batch` 跑 chains 則自動每 chain 一個 clone 並行
+  （見下節）。-ffast-math 只影響 models_batch.c，
   NaN/Inf 輸入唔保證 IEEE 傳播；negbin/robust-t 仍係 numeric gradient，
   dim 大時慢（同之前一樣）。
+
+## 多線程（OpenMP，可選）
+Chains（NUTS／HMC／batch）同 SBC reps 可以並行。跟 libml 模式：
+`OPENMP ?= 1`，`OMPFLAGS=-fopenmp` 獨立於 `CFLAGS`（CI override
+`CFLAGS="-O2 -Wall -Wextra -Iinclude"` 唔會甩 OpenMP）；
+`make OPENMP=0` 純 libm build（`ldd` 無 libgomp，`n_threads` 忽略、
+順序跑、結果不變）。**切換 OPENMP 要先 `make clean`**（object 唔會因
+flag 改變自動重編）。
+
+`n_threads` 語意（`BayesNutsConfig`／`BayesHmcConfig` 尾加欄位，舊
+positional init 零填=0；threads 數 cap 喺 chains／reps 數）：
+
+| 入口 | `<=0` | `=1` | `>1` |
+|---|---|---|---|
+| `bayes_nuts_sample`／`bayes_hmc_sample`（generic） | 順序（預設安全） | 順序 | 並行，opt-in |
+| `bayes_nuts_sample_batch` | 全部 cores（預設並行） | 順序 | 指定數目 |
+| `bayes_sbc_run_mt(...,n_threads,...)` | 全部 cores | 順序 | 指定數目 |
+| Python `nuts_sample_model`／`nuts_sample_hier_logistic` | 全部 cores（預設 0） | 順序 | 指定數目 |
+| Python `nuts_sample`（callback） | 順序 | 順序 | raise `ValueError` |
+
+- Generic 預設順序，因為 caller 嘅 logpost／ctx 未必 thread-safe
+  （Python callback 更加唔可以多線程 call）。`n_threads>1` 即係你保證
+  logpost+ctx thread-safe：ctx 唯讀或自行同步；每 chain 有自己
+  scratch 同 RNG，library 嗰邊無共享可變狀態。Batch 每 chain 一個
+  model clone（data 唯讀共享、eta/resid scratch 獨立；dispatch family
+  嘅 glm/hier ctx 指向共享唯讀 data），用完釋放，原 model 唔郁。
+  SBC mt 嘅 prior/simulate/fit callbacks 同 ctx 一樣要 thread-safe
+  （傳入嘅 rng／theta／draws buffer 每 rep 私有）。
+  `bayes_sbc_run` 保留做順序版（= mt 單線程）。
+- **Seed 分流**：每 chain／rep 獨立 RNG，seed 由 `cfg.seed` 經
+  splitmix64 式 hash（chain/rep index 入 hash）衍生，init jitter 都用
+  per-chain RNG。結果 bitwise 同線程數無關（1 vs 4 threads draws／
+  accept／step size／divergences 完全一致，`tests/test_mt.c` 驗證；
+  SBC counts 順序合併，chi2 一致）。**代價：同舊版單一 stream 嘅
+  draws 唔同——同一 seed 唔再重現舊 draws**（統計性質不變，舊測試
+  照 PASS；要重現舊結果要用舊版 code）。
+- 加速上限係 chains 數（4 chains 最多 4 線程有用）；chain 之間
+  warmup／treedepth 唔平衡會令尾段有 thread 閒置。SBC reps 多而
+  均勻，擴展通常好過 chains。
+- **容器提示**：`OMP_WAIT_POLICY=PASSIVE`。libgomp 預設 spin-wait，
+  喺 CPU quota 容器入面 spin 嘅 thread 會食 quota、拖慢做嘢嘅
+  thread，可以慢過單線程（libml 已有呢個教訓）。Benchmark 一律
+  PASSIVE 量度。
+- 實測（VM 4 vCPU，`OMP_WAIT_POLICY=PASSIVE`，3 次中位數，1 vs 4
+  threads 交替次序；VM 有其他 load，數字係下限唔係上限）：
+  batch logistic n=2000、P=11（連 intercept，即 1+10 covariates）、
+  4 chains、warmup 1000、draws 1000：1 thread 22.71s、4 threads
+  17.56s，**1.29x**（另一輪 load 較高時 41.87s vs 21.40s，1.96x；
+  draws checksum 兩邊相同）。SBC reps=1024（每 rep fit=1-chain NUTS
+  warmup/draws 500、n=200）：2.63s vs 2.02s，**1.30x**，chi2 相同。
+  加速遠低過 4x 主要係 VM 本身：純運算 microbench 1→2 threads 得
+  1.5x、4 threads 無再快（0.93s/0.62s/0.68s），即呢部 VM 實際並行
+  吞吐約 1.5–2 cores，唔係 code 串行化；喺真 4 cores 機器預期接近
+  chains 數上限（扣 warmup 唔平衡尾段）。

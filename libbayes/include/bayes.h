@@ -1,8 +1,15 @@
 /* libbayes - a small C library for Bayesian inference.
  * Layers: reverse-mode autodiff tape, log-density helpers,
- * HMC sampler, MCMC diagnostics. No dependencies beyond libm.
+ * HMC sampler, MCMC diagnostics. No dependencies beyond libm
+ * (OpenMP is optional, build-time only: OPENMP=0 removes it).
  * Phase 1: scalar autodiff + HMC (fixed step size) + R-hat/ESS.
- */
+ *
+ * Multithreading: chains (NUTS/HMC/batch) and SBC reps can run in
+ * parallel via OpenMP. Each chain/rep has its own RNG seeded from
+ * hash(seed, index) (splitmix64-style), so results are bitwise
+ * identical for any thread count -- but DIFFERENT from the old
+ * single-shared-stream draws: the same seed no longer reproduces
+ * pre-multithreading output. See README "Multithreading". */
 #ifndef BAYES_H
 #define BAYES_H
 #include <stddef.h>
@@ -50,6 +57,11 @@ typedef struct {
     int dim, chains, warmup, draws, leapfrog;
     double step_size;
     unsigned long long seed;
+    /* <=1 (incl. zero-filled old-style init): sequential, the safe
+     * default. >1: chains in parallel; logpost+ctx MUST then be
+     * thread-safe (ctx read-only or internally synchronized; each
+     * chain has its own scratch/RNG). Ignored in OPENMP=0 builds. */
+    int n_threads;
 } BayesHmcConfig;
 typedef struct {
     double *draws;        /* chains x draws x dim, row-major */
@@ -81,6 +93,15 @@ typedef struct {
     double target_accept;   /* e.g. 0.8 */
     unsigned long long seed;
     int dense_mass;         /* 0 diagonal, 1 dense covariance */
+    /* bayes_nuts_sample: <=1 (incl. zero-filled old-style init) is
+     * sequential, the safe default because ctx/logpost may not be
+     * thread-safe (e.g. a Python callback). >1 is explicit opt-in:
+     * chains run in parallel and logpost+ctx MUST be thread-safe
+     * (ctx read-only or internally synchronized; each chain has its
+     * own scratch/RNG). bayes_nuts_sample_batch instead treats
+     * <=0 as "all cores" (its clones are thread-safe by construction)
+     * and 1 as sequential. Ignored in OPENMP=0 builds. */
+    int n_threads;
 } BayesNutsConfig;
 typedef struct {
     double *draws;          /* chains x draws x dim */
@@ -129,7 +150,6 @@ BayesVar bayes_logdet_corr_tape(BayesTape *t, const BayesVar *R, int n);
 typedef struct { const double *y; const int *t_idx; const double *X;
                  int n, G, P; } BayesHierLogistic;
 double bayes_hier_logistic_logpost(const double *theta, double *grad, void *ctx);
-#endif
 
 /* ---------- Phase 6: approximate inference (vi.c) ---------- */
 typedef struct { double *mean, *sd, *cov; double elbo; int dim, iters; } BayesGaussApprox;
@@ -215,10 +235,25 @@ typedef int (*BayesSbcFit)(void *data, int dim, int S, BayesRng *rng,
 typedef struct { double chi2; int df, reps, bins; double *rank_frac; } BayesSbcResult;
 void bayes_sbc_result_free(BayesSbcResult *r);
 /* Rank of true theta among S posterior draws, per dimension pooled.
- * chi2 vs uniform over bins; large chi2 => sampler/fit is wrong. */
+ * chi2 vs uniform over bins; large chi2 => sampler/fit is wrong.
+ * Each rep has its own RNG seeded from hash(seed, rep); per-rep rank
+ * counts are merged in rep order, so chi2/rank_frac are bitwise
+ * identical for any thread count. (Seed splitting changes results vs
+ * the old single-stream version for the same seed.)
+ * bayes_sbc_run is the sequential form. bayes_sbc_run_mt runs reps in
+ * parallel: n_threads <= 0 means all cores, 1 means sequential, >1
+ * that many (capped at reps); ignored in OPENMP=0 builds. With
+ * n_threads != 1 the prior/simulate/fit callbacks and ctx MUST be
+ * thread-safe (ctx read-only or internally synchronized; the rng,
+ * theta and draws buffers handed to a rep are private to that rep,
+ * and simulate's returned data is freed by the harness per rep). */
 int bayes_sbc_run(int dim, int reps, int S, int bins, unsigned long long seed,
                   BayesSbcPrior prior, BayesSbcSimulate simulate, BayesSbcFit fit,
                   void *ctx, BayesSbcResult *out);
+int bayes_sbc_run_mt(int dim, int reps, int S, int bins, unsigned long long seed,
+                     int n_threads,
+                     BayesSbcPrior prior, BayesSbcSimulate simulate, BayesSbcFit fit,
+                     void *ctx, BayesSbcResult *out);
 
 /* ---------- Batch models: full-C logpost (models_batch.c) ----------
  * Data are copied ONCE into the model (X transposed to Xt[P][n] for the
@@ -245,8 +280,10 @@ int bayes_sbc_run(int dim, int reps, int S, int bins, unsigned long long seed,
  * returns NULL rather than silently ignoring it.
  * t_idx/G are used only by HIER_LOGISTIC (t_idx[i] in [0,G)); pass
  * NULL/0 otherwise. Returns NULL on bad input or allocation failure.
- * NOT thread-safe: eta/resid scratch lives in the model, so use one model
- * per thread (bayes_nuts_sample_batch runs chains sequentially). */
+ * A single model is NOT thread-safe for concurrent bayes_batch_logpost
+ * calls: eta/resid scratch lives in the model, so use one model per
+ * thread if calling the logpost yourself. bayes_nuts_sample_batch
+ * handles this internally (one clone per chain, see below). */
 typedef enum {
     BAYES_BATCH_LOGISTIC = 0,
     BAYES_BATCH_POISSON,
@@ -267,9 +304,17 @@ int  bayes_batch_model_dim(const BayesBatchModel *m);
 double bayes_batch_logpost(const double *theta, double *grad, void *ctx);
 /* NUTS on a batch model. cfg may be NULL (defaults: chains=4, warmup=1000,
  * draws=1000, max_treedepth=10, target_accept=0.8, seed=2027, diagonal
- * mass). If cfg is given it is copied and cfg.dim is IGNORED/overwritten
- * with the model dim; max_treedepth <= 0 becomes 10. init is chains x dim
- * or NULL. Returns 0 on success (bayes_nuts_sample's code otherwise). */
+ * mass, n_threads=0). If cfg is given it is copied and cfg.dim is
+ * IGNORED/overwritten with the model dim; max_treedepth <= 0 becomes 10.
+ * cfg.n_threads: <=0 = all cores (parallel by default; each chain gets
+ * its own model clone -- data shared read-only, eta/resid scratch
+ * private; dispatch families' glm/hier ctx point at the shared
+ * read-only data), 1 = sequential, >1 = that many (capped at chains).
+ * Results are bitwise identical for any thread count. init is
+ * chains x dim or NULL. Returns 0 on success (-1 on bad input /
+ * allocation failure). */
 int bayes_nuts_sample_batch(BayesBatchModel *model,
                             const BayesNutsConfig *cfg, const double *init,
                             BayesNutsResult *out);
+
+#endif /* BAYES_H */

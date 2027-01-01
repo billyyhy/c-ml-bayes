@@ -20,6 +20,8 @@
 #ifndef LIBSTATS_H
 #define LIBSTATS_H
 
+#include <stdint.h>
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -204,6 +206,59 @@ double lognormal_reliability(double t, double mu, double sigma);
 double lognormal_hazard(double t, double mu, double sigma);
 double lognormal_mean(double mu, double sigma);
 double lognormal_median(double mu, double sigma);
+
+/* ------------------------------------------------------------------ */
+/* Bootstrap (nonparametric, resample subjects with replacement)       */
+/* ------------------------------------------------------------------ */
+
+/* Both functions below draw `reps` bootstrap resamples of the n
+ * subjects (times/events, plus the covariate row for Cox) with
+ * replacement, refit, and summarise the replicate estimates:
+ *   *_reps_out   replicate estimates in replication order (may be
+ *                NULL); KM: reps values; Cox: reps x p row-major
+ *   se_out       bootstrap SE per estimate: sample sd (ddof=1) of
+ *                the successful replicates (may be NULL; Cox: [p])
+ *   ci_lo/ci_hi  percentile interval at `level` (e.g. 0.95):
+ *                type-7 linear-interpolation quantiles of the
+ *                successful replicates (either may be NULL; Cox:
+ *                [p]). Plain percentile, not BCa/studentised.
+ *   n_failed_out number of failed replications (may be NULL)
+ *
+ * Failed replications: a resample can be inestimable -- no events,
+ * singular Cox information, or separation / non-convergence. Such
+ * replications are counted in *n_failed_out, left as NaN in
+ * *_reps_out (whole row for Cox), and excluded from the SE/CI,
+ * which use successful replications only. A non-trivial failure
+ * rate is itself diagnostic (sparse events / separation); do not
+ * silently quote the SE without it. If fewer than 2 replications
+ * succeed, se_out/ci_* are set to NaN and LS_ERR_NO_CONVERGE is
+ * returned (replicate output and failure count are still filled).
+ * If the original data have no events, LS_ERR_NO_EVENTS is returned
+ * before any resampling.
+ *
+ * Parallelism / determinism: replications run in parallel under
+ * OpenMP (n_threads <= 0 = all cores, 1 = sequential, >1 capped at
+ * the OpenMP maximum and at reps; ignored in OPENMP=0 builds).
+ * libstats has no public RNG; the bootstrap carries an internal
+ * splitmix64 generator, and replication r uses a stream derived
+ * from (seed, r) by splitmix64-style seed splitting, writing only
+ * its own replicate row. SEs/CIs are merged sequentially in
+ * replication order, so all outputs are bitwise identical for any
+ * thread count. */
+
+ls_status ls_bootstrap_km_rmst(const double *times, const int *events,
+                               int n, double tau, int reps,
+                               uint64_t seed, int n_threads,
+                               double *reps_out, double *se_out,
+                               double *ci_lo, double *ci_hi,
+                               double level, int *n_failed_out);
+
+ls_status ls_bootstrap_cox_coef(const double *times, const int *events,
+                                const double *X, int n, int p, int reps,
+                                uint64_t seed, int n_threads,
+                                double *beta_reps_out, double *se_out,
+                                double *ci_lo, double *ci_hi,
+                                double level, int *n_failed_out);
 
 #ifdef __cplusplus
 }

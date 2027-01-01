@@ -2,6 +2,29 @@
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
+#include <stdint.h>
+#ifdef _OPENMP
+#include <omp.h>
+#endif
+
+/* Resolve a requested thread count: <=0 = all cores, capped at the
+ * OpenMP maximum; always 1 in OPENMP=0 (pure-libm) builds. */
+static int ml_resolve_threads(int want){
+#ifdef _OPENMP
+    int mx = omp_get_max_threads();
+    if (want <= 0) return mx;
+    return want < mx ? want : mx;
+#else
+    (void)want;
+    return 1;
+#endif
+}
+/* splitmix64 finaliser: decorrelates sequential seed material. */
+static uint64_t ml_splitmix64(uint64_t z){
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+    return z ^ (z >> 31);
+}
 
 /* ---------- CART core ----------
  * One tree type for classification (leaf class distribution) and
@@ -208,16 +231,30 @@ void ml_tree_free(MlTree *t){
     free(t->nodes); free(t);
 }
 
-/* ---------- Random forest ---------- */
+/* ---------- Random forest ----------
+ * Parallelism: trees are built concurrently (OpenMP, if compiled
+ * in). Determinism across thread counts is by construction:
+ *  - per-tree seeds are derived sequentially from the caller's rng
+ *    (splitmix64-style) before the parallel loop, so tree e's
+ *    bootstrap sample and feature subsampling depend only on e and
+ *    the initial rng state, never on scheduling;
+ *  - OOB votes are accumulated per row in tree order (rows are the
+ *    parallel unit), so the floating-point summation order for each
+ *    row is fixed;
+ *  - predict/proba likewise sum over trees in order within each row.
+ * Hence predictions, probabilities and the OOB score are bitwise
+ * identical for any n_threads (and in OPENMP=0 builds). */
 struct MlForest {
     MlTree **trees; int n_trees, d, classes;
     double oob;           /* -1 unavailable */
+    int n_threads;        /* resolved thread count for predict */
 };
 static MlForest *forest_fit(const double *X, const double *y, const int *yc,
                             int n, int d, int classes,
                             const MlForestConfig *cfg, MlRng *rng){
     MlForest *f = calloc(1, sizeof(MlForest));
     f->n_trees = cfg->n_estimators; f->d = d; f->classes = classes; f->oob = -1;
+    f->n_threads = ml_resolve_threads(cfg->n_threads);
     f->trees = malloc(cfg->n_estimators*sizeof(MlTree*));
     int max_feat = cfg->max_features;
     if (max_feat <= 0)
@@ -225,38 +262,72 @@ static MlForest *forest_fit(const double *X, const double *y, const int *yc,
     if (max_feat < 1) max_feat = 1;
     MlTreeConfig tc = { cfg->max_depth, cfg->min_samples_leaf, max_feat,
                         classes > 0 ? ML_CRITERION_GINI : ML_CRITERION_MSE };
-    double *oob_votes = classes > 0 ? calloc((size_t)n*classes, sizeof(double)) : NULL;
-    int *oob_count = calloc(n, sizeof(int));
-    int *sample = malloc(n*sizeof(int));
-    char *inbag = malloc(n);
-    for (int e = 0; e < cfg->n_estimators; e++){
+    int nt = cfg->n_estimators;
+    /* Derive per-tree seeds sequentially from the caller's rng.
+     * Advancing rng->s by the splitmix64 golden increment per tree
+     * and finalising gives well-separated streams; the caller's rng
+     * is left advanced by nt steps (documented behaviour change vs
+     * the old single-stream draw). */
+    uint64_t *tree_seed = malloc((size_t)nt*sizeof(uint64_t));
+    for (int e = 0; e < nt; e++){
+        rng->s += 0x9E3779B97F4A7C15ULL;
+        tree_seed[e] = ml_splitmix64(rng->s);
+    }
+    int want_oob = cfg->bootstrap && classes > 0;
+    /* inbag[e*n + i]: was row i in tree e's bootstrap sample?
+     * Kept so OOB votes can be merged afterwards in tree order. */
+    char *inbag = want_oob ? calloc((size_t)nt*n, 1) : NULL;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(dynamic, 1) num_threads(f->n_threads)
+#endif
+    for (int e = 0; e < nt; e++){
+        MlRng trng; ml_rng_seed(&trng, (unsigned long long)tree_seed[e]);
+        int *sample = malloc(n*sizeof(int));
         if (cfg->bootstrap){
-            memset(inbag, 0, n);
-            for (int i = 0; i < n; i++){ sample[i] = ml_rng_int(rng, n); inbag[sample[i]] = 1; }
-        } else for (int i = 0; i < n; i++) sample[i] = i;
-        f->trees[e] = tree_fit(X, y, yc, n, d, classes, &tc, rng, sample, n);
-        if (cfg->bootstrap && classes > 0){
-            double *proba = malloc((size_t)n*classes*sizeof(double));
-            ml_tree_predict_proba(f->trees[e], X, n, proba);
-            for (int i = 0; i < n; i++) if (!inbag[i]){
-                oob_count[i]++;
-                for (int c = 0; c < classes; c++) oob_votes[i*classes+c] += proba[i*classes+c];
+            for (int i = 0; i < n; i++){
+                sample[i] = ml_rng_int(&trng, n);
+                if (inbag) inbag[(size_t)e*n + sample[i]] = 1;
             }
-            free(proba);
-        }
+        } else for (int i = 0; i < n; i++) sample[i] = i;
+        f->trees[e] = tree_fit(X, y, yc, n, d, classes, &tc, &trng, sample, n);
+        free(sample);
     }
-    if (cfg->bootstrap && classes > 0){
+    free(tree_seed);
+    if (want_oob){
+        /* Row-parallel merge: each row sums its OOB trees' leaf
+         * distributions in tree order -> fixed summation order,
+         * bitwise independent of thread count. */
+        int *oob_correct = calloc(n, sizeof(int));
+        int *oob_counted = calloc(n, sizeof(int));
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) num_threads(f->n_threads) if(n >= 512)
+#endif
+        for (int i = 0; i < n; i++){
+            double *votes = calloc(classes, sizeof(double));
+            int cnt = 0;
+            for (int e = 0; e < nt; e++){
+                if (inbag[(size_t)e*n + i]) continue;
+                const Node *nd = leaf_of(f->trees[e], X + (size_t)i*d);
+                for (int c = 0; c < classes; c++)
+                    votes[c] += nd->proba ? nd->proba[c]
+                                          : (c == (int)nd->value);
+                cnt++;
+            }
+            if (cnt > 0){
+                int best = 0;
+                for (int c = 1; c < classes; c++)
+                    if (votes[c] > votes[best]) best = c;
+                oob_counted[i] = 1;
+                oob_correct[i] = (best == yc[i]);
+            }
+            free(votes);
+        }
         int correct = 0, counted = 0;
-        for (int i = 0; i < n; i++) if (oob_count[i] > 0){
-            int best = 0;
-            for (int c = 1; c < classes; c++)
-                if (oob_votes[i*classes+c] > oob_votes[i*classes+best]) best = c;
-            if (best == yc[i]) correct++;
-            counted++;
-        }
+        for (int i = 0; i < n; i++){ correct += oob_correct[i]; counted += oob_counted[i]; }
         if (counted) f->oob = (double)correct/counted;
+        free(oob_correct); free(oob_counted);
     }
-    free(oob_votes); free(oob_count); free(sample); free(inbag);
+    free(inbag);
     return f;
 }
 MlForest *ml_forest_classifier_fit(const double *X, const int *y, int n, int d,
@@ -267,23 +338,35 @@ MlForest *ml_forest_regressor_fit(const double *X, const double *y, int n, int d
                                   const MlForestConfig *cfg, MlRng *rng){
     return forest_fit(X, y, NULL, n, d, 0, cfg, rng);
 }
+/* Row-parallel predict: within a row, trees are summed in order
+ * (value / n_trees accumulated per tree, exactly as the old
+ * sequential version), so results are bitwise thread-count
+ * independent. Parallel only for large n to avoid team overhead. */
 void ml_forest_predict(const MlForest *f, const double *X, int n, double *out){
-    memset(out, 0, n*sizeof(double));
-    double *tmp = malloc(n*sizeof(double));
-    for (int e = 0; e < f->n_trees; e++){
-        ml_tree_predict(f->trees[e], X, n, tmp);
-        for (int i = 0; i < n; i++) out[i] += tmp[i]/f->n_trees;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) num_threads(f->n_threads) if(n >= 512)
+#endif
+    for (int i = 0; i < n; i++){
+        double acc = 0;
+        for (int e = 0; e < f->n_trees; e++)
+            acc += leaf_of(f->trees[e], X + (size_t)i*f->d)->value / f->n_trees;
+        out[i] = acc;
     }
-    free(tmp);
 }
 void ml_forest_predict_proba(const MlForest *f, const double *X, int n, double *proba){
-    memset(proba, 0, (size_t)n*f->classes*sizeof(double));
-    double *tmp = malloc((size_t)n*f->classes*sizeof(double));
-    for (int e = 0; e < f->n_trees; e++){
-        ml_tree_predict_proba(f->trees[e], X, n, tmp);
-        for (int i = 0; i < n*f->classes; i++) proba[i] += tmp[i]/f->n_trees;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) num_threads(f->n_threads) if(n >= 512)
+#endif
+    for (int i = 0; i < n; i++){
+        double *row = proba + (size_t)i*f->classes;
+        for (int c = 0; c < f->classes; c++) row[c] = 0;
+        for (int e = 0; e < f->n_trees; e++){
+            const Node *nd = leaf_of(f->trees[e], X + (size_t)i*f->d);
+            for (int c = 0; c < f->classes; c++)
+                row[c] += (nd->proba ? nd->proba[c]
+                                     : (c == (int)nd->value)) / f->n_trees;
+        }
     }
-    free(tmp);
 }
 void ml_forest_predict_class(const MlForest *f, const double *X, int n, int *out){
     double *proba = malloc((size_t)n*f->classes*sizeof(double));

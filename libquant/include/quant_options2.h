@@ -76,11 +76,27 @@ double quant_asian_geometric(double S, double K, double T, double r,
    n_paths is the TOTAL number of paths (rounded down to even);
    each antithetic pair mean is one sample for the standard error.
    stderr_out (may be NULL) receives the Monte Carlo standard error
-   of the returned price. Same seed => identical result. */
+   of the returned price. Same seed => identical result.
+   Multithreading: the plain function runs in parallel by default
+   (OpenMP build; pure computation, no callbacks).  The _mt variant
+   takes n_threads (<= 0 = all cores, 1 = single-threaded).
+   Antithetic pairs are split into FIXED blocks of 1024 pairs,
+   independent of thread count; each block has its own QuantRng
+   seeded by splitmix64(seed + block_index), and block partial
+   sum/sumsq are merged in block order, so price and stderr are
+   bitwise identical for any thread count.  NOTE (seed-stream
+   change): because of this block seed splitting, the same seed no
+   longer reproduces the pre-multithreading single-stream result
+   bit-for-bit -- the estimator and its statistical properties are
+   unchanged, but the particular random draws differ. */
 double quant_asian_arithmetic_mc(double S, double K, double T, double r,
                                  double q, double sigma, int is_call,
                                  int n_paths, int n_steps, uint64_t seed,
                                  double *stderr_out);
+double quant_asian_arithmetic_mc_mt(double S, double K, double T, double r,
+                                    double q, double sigma, int is_call,
+                                    int n_paths, int n_steps, uint64_t seed,
+                                    double *stderr_out, int n_threads);
 
 /* ---------- 4. Lookback (fixed strike) and digital options ---------- */
 /* Fixed-strike lookback, continuous monitoring, Goldman-Sosin-Gatto
@@ -153,11 +169,23 @@ int quant_svi_check_calendar(const QuantSVIParams *params, const double *T,
    The Monte Carlo standard error (stderr_out, may be NULL) does NOT
    include this bias. Antithetic pairs; n_paths total, rounded down
    to even. As xi -> 0 with v0 = theta = sigma^2 this degenerates to
-   Black-Scholes with vol sigma. */
+   Black-Scholes with vol sigma.
+   Multithreading: same scheme as quant_asian_arithmetic_mc -- plain
+   function parallel by default, _mt takes n_threads (<= 0 = all
+   cores, 1 = single-threaded), fixed 1024-pair blocks with
+   splitmix64(seed + block_index) block seeds, ordered merge, so
+   price/stderr are bitwise thread-count invariant; and the same
+   seed-stream change vs the pre-multithreading single-stream
+   version applies (statistics unchanged, draws differ). */
 double quant_heston_call_mc(double S, double K, double T, double r, double q,
                             double v0, double kappa, double theta, double xi,
                             double rho, int n_paths, int n_steps,
                             uint64_t seed, double *stderr_out);
+double quant_heston_call_mc_mt(double S, double K, double T, double r,
+                               double q, double v0, double kappa,
+                               double theta, double xi, double rho,
+                               int n_paths, int n_steps, uint64_t seed,
+                               double *stderr_out, int n_threads);
 
 /* ---------- 8. Merton jump-diffusion (analytic series) ---------- */
 /* Merton (1976) jump-diffusion. Log jump size ~ N(mu_j, sigma_j^2),

@@ -1,7 +1,7 @@
 # libstats
 
 Survival analysis and reliability estimation in pure C (C11, depends only on
-libm). Written for failure-time / time-to-event data with **right censoring**:
+libm, plus optional OpenMP for the bootstrap — `OPENMP=0` removes it). Written for failure-time / time-to-event data with **right censoring**:
 units still running at the end of observation, patients still alive at last
 follow-up, and so on.
 
@@ -13,6 +13,7 @@ follow-up, and so on.
 | Log-rank test | Two-group comparison, hypergeometric variance, chi-square(1) p-value from a hand-written regularised incomplete gamma |
 | Cox proportional hazards | Partial likelihood maximised by Newton–Raphson with step-halving, **Efron** tie handling, coefficient SEs from the observed information, hazard ratios, Wald z/p, **Breslow** baseline cumulative hazard, predicted survival S(t \| x) |
 | Parametric MLE | Weibull (shape k, scale λ) and lognormal (μ, σ) fitted by maximum likelihood under right censoring, using a hand-written BFGS optimiser with analytic gradients; parameter SEs from the observed information via the delta method; log-likelihood and AIC for model comparison |
+| Bootstrap | Nonparametric subject-resampling bootstrap for KM restricted mean (`ls_bootstrap_km_rmst`) and Cox coefficients (`ls_bootstrap_cox_coef`): SEs + percentile CIs, failed-replication counting, OpenMP-parallel replications |
 | Reliability | R(t) and hazard h(t) for both distributions, mean life λ·Γ(1+1/k) (Weibull) / exp(μ+σ²/2) (lognormal), medians, KM restricted mean |
 
 Conventions: `events[i] = 1` means the event (failure) was observed at
@@ -26,7 +27,7 @@ result struct is zeroed. Results with heap arrays (`km_result`,
 ## Build and test
 
 ```sh
-make        # libstats.a, libstats.so, test_libstats
+make        # libstats.a, libstats.so, test binaries
 make test   # hand-computed examples + fixed-seed simulation recovery
 ```
 
@@ -90,6 +91,53 @@ double s = cox_predict_survival(&cx, x_profile, 1000.0);
 cox_free(&cx);
 ```
 
+## Bootstrap + multithreading
+
+`ls_bootstrap_km_rmst(times, events, n, tau, reps, seed, n_threads,
+reps_out, se_out, ci_lo, ci_hi, level, n_failed_out)` and
+`ls_bootstrap_cox_coef(times, events, X, n, p, reps, seed,
+n_threads, beta_reps_out, se_out, ci_lo, ci_hi, level,
+n_failed_out)` resample subjects with replacement, refit, and
+summarise the replicate RMST / Cox coefficients: bootstrap SE
+(sample sd, ddof=1) and plain percentile CI at `level` (type-7
+quantiles; not BCa/studentised). Replicate output buffers may be
+NULL (Cox: `reps x p` row-major when given).
+
+**Failed replications** (resample with no events, singular Cox
+information, separation/non-convergence) are counted in
+`*n_failed_out`, left as NaN in the replicate output, and excluded
+from the SE/CI, which use successful replications only. A
+non-trivial failure rate is itself diagnostic of sparse events /
+separation — report it alongside the SE. Fewer than 2 successes
+returns `LS_ERR_NO_CONVERGE` with NaN SE/CI; no events in the
+original data returns `LS_ERR_NO_EVENTS` up front.
+
+Replications run in parallel under OpenMP (`n_threads <= 0` = all
+cores, `1` = sequential; Makefile `OPENMP=1` by default,
+`OPENMP=0` = pure libm, same results single-threaded; toggling
+needs `make clean`). libstats has no public RNG, so the bootstrap
+carries an internal splitmix64 generator; replication r uses a
+stream derived from `(seed, r)` and writes only its own replicate
+row, and SEs/CIs merge sequentially in replication order — all
+outputs are **bitwise identical for any thread count**. On
+quota-limited containers set `OMP_WAIT_POLICY=PASSIVE` — the
+default spin-wait can make multithreading slower than one thread.
+
+Verification (tests/test_bootstrap.c): KM RMST bootstrap SE 0.1557
+vs Greenwood-based analytic SE 0.1557 (ratio 1.000, n=600,
+reps=2000); Cox bootstrap SEs vs model-based SEs ratios
+0.95/1.05/1.04 (n=800, p=3, reps=400); sparse data (1 event in 20)
+→ 71/200 failed reps counted with NaN replicates and SE from
+successes; reps/SE/CI bitwise identical 1 vs 4 threads.
+
+Benchmark (4-core dev VM, `OMP_WAIT_POLICY=PASSIVE`, median):
+Cox bootstrap n=2000, p=5, reps=400: 1 thread 3.28s -> 4 threads
+2.21s (1.49x, median of 5). KM RMST bootstrap n=2000, reps=10000,
+tau=10: 1 thread 9.19s -> 4 threads 3.51s (2.62x, median of 5).
+Honest caveat: the dev VM CPU quota is ~1.5 shared cores and
+timing variance between runs is large (single runs varied ~2x),
+so treat these as magnitude checks, not clean 4-core scaling.
+
 ## Notes on method
 
 - **KM confidence intervals** use the log-log transform:
@@ -126,7 +174,9 @@ cox_free(&cx);
   (accelerated-failure-time regression is not implemented), and times must
   be strictly positive. With very few events the MLE can be unstable —
   check the SEs.
-- Standard errors are asymptotic (observed information / Greenwood). With
+- Model-based standard errors are asymptotic (observed information /
+  Greenwood); bootstrap SEs/CIs are available for KM RMST and Cox
+  coefficients (see above) but are plain percentile intervals. With
   small samples or heavy censoring, treat CIs and p-values as approximate.
 - No plotting, no data-frame/CSV layer: plain arrays in, structs out.
 
@@ -139,5 +189,7 @@ src/km.c             Kaplan–Meier + Greenwood + log-log CI
 src/logrank.c        two-group log-rank test
 src/cox.c            Cox PH (Efron, Newton–Raphson, Breslow baseline)
 src/parametric.c     Weibull/lognormal censored MLE (BFGS), R(t)/h(t)/mean
+src/bootstrap.c      KM RMST / Cox bootstrap (internal splitmix64, OpenMP)
 tests/test_libstats.c
+tests/test_bootstrap.c
 ```

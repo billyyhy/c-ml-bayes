@@ -35,7 +35,7 @@ static double cv_forest_score(const int *tr,int ntr,const int *te,int nte,void *
     for(int i=0;i<ntr;i++){ memcpy(Xtr+i*c->d,c->X+tr[i]*c->d,c->d*sizeof(double)); ytr[i]=c->y[tr[i]]; }
     for(int i=0;i<nte;i++){ memcpy(Xte+i*c->d,c->X+te[i]*c->d,c->d*sizeof(double)); yte[i]=c->y[te[i]]; }
     MlRng rng; ml_rng_seed(&rng,99);
-    MlForestConfig fc={100,-1,2,0,1};
+    MlForestConfig fc={100,-1,2,0,1,0};
     MlForest *f=ml_forest_classifier_fit(Xtr,ytr,ntr,c->d,2,&fc,&rng);
     int *pred=malloc(nte*sizeof(int));
     ml_forest_predict_class(f,Xte,nte,pred);
@@ -69,7 +69,7 @@ static void test_forest_circles(void){
     double acc_log=ml_accuracy(yte,pred,nte);
     double auc_log=ml_roc_auc(yte,proba,nte);
     /* forest */
-    MlForestConfig fc={200,-1,2,0,1};
+    MlForestConfig fc={200,-1,2,0,1,0};
     MlForest *f=ml_forest_classifier_fit(Xtr,ytr,ntr,d,2,&fc,&rng);
     ml_forest_predict_class(f,Xte,nte,pred);
     double acc_rf=ml_accuracy(yte,pred,nte);
@@ -190,7 +190,7 @@ static void test_forest_regressor(void){
         for(int j=0;j<d;j++) X[i*d+j]=ml_rng_normal(&rng);
         y[i]=X[i*d]*X[i*d]+sin(2*X[i*d+1])+0.1*ml_rng_normal(&rng);
     }
-    MlForestConfig fc={100,-1,2,0,1};
+    MlForestConfig fc={100,-1,2,0,1,0};
     MlForest *f=ml_forest_regressor_fit(X,y,n,d,&fc,&rng);
     double *pred=malloc(n*sizeof(double));
     ml_forest_predict(f,X,n,pred);

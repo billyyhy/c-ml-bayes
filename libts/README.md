@@ -2,7 +2,7 @@
 
 ACF/PACF, AR/ARMA estimation, GARCH(1,1), Kalman filter state-space
 models (local level / local linear trend), ADF unit-root test, and
-forecasts with prediction intervals. Pure C, depends only on libm.
+forecasts with prediction intervals. Pure C, depends only on libm (plus optional OpenMP for the bootstrap; `OPENMP=0` removes it).
 Part of the `c-ml-bayes` portfolio; sibling libraries cover Bayesian
 inference (`libbayes`) and machine learning (`libml`).
 
@@ -22,6 +22,7 @@ make test   # simulation-based test suite (fixed seeds, ~10 s)
 | Kalman | `ts_kalman_filter`, `ts_kalman_smooth`, `ts_kalman_fit`, `ts_kalman_forecast` | local level & local linear trend, RTS smoother, MLE of variances over log-parameters, diffuse-style init (κ=1e7) |
 | ADF | `ts_adf` | regression with none/constant/trend, AIC lag selection up to Schwert's rule, MacKinnon-style critical values (approximate, see below) |
 | Forecast | `ts_ar_forecast`, `ts_arma_forecast`, `ts_kalman_forecast`, `ts_forecast_interval` | psi-weight forecast-error variances; Gaussian intervals |
+| Bootstrap | `ts_block_bootstrap_mean` | circular moving block bootstrap for the mean (block_len=1 = iid), percentile CI, OpenMP-parallel replications |
 | Utilities | `ts_rng_*`, `ts_norm_quantile`, `ts_ols` | splitmix64 + Box–Muller simulation RNG; Acklam inverse-normal; small OLS |
 
 Sign convention: `y_t − μ = Σ φᵢ(y_{t−i} − μ) + e_t + Σ θⱼ e_{t−j}`
@@ -75,6 +76,44 @@ int main(void)
 ```
 
 Compile with `gcc -O3 -Iinclude example.c libts.a -lm`.
+
+## Moving block bootstrap + multithreading
+
+`ts_block_bootstrap_mean(y, n, block_len, reps, seed, n_threads,
+reps_out, se_out, ci_lo, ci_hi, level)` estimates the SE of the
+sample mean under serial dependence: each replication concatenates
+circular blocks of length `block_len` (start uniform on `0..n-1`,
+wrapping past the end, last block truncated to length `n`) and
+records the resample mean. `block_len = 1` is exactly the iid
+bootstrap, which understates the SE under positive autocorrelation;
+choose `block_len` to span the dependence (rules of thumb scale like
+n^(1/3), tuned to the autocorrelation decay — the choice is the
+caller's and it matters). Outputs (any may be NULL): replicate
+means, bootstrap SE (sample sd, ddof=1), and a plain percentile CI
+at `level` (type-7 quantiles; not BCa/studentised).
+
+Replications run in parallel under OpenMP (`n_threads <= 0` = all
+cores, `1` = sequential; Makefile `OPENMP=1` by default,
+`OPENMP=0` = pure libm, same results single-threaded; toggling
+needs `make clean`). Replication r uses its own RNG seeded by a
+splitmix64-style derivation from `(seed, r)` and writes only
+`reps_out[r]`; SE/CI are merged sequentially in replication order,
+so results are **bitwise identical for any thread count**. On
+quota-limited containers set `OMP_WAIT_POLICY=PASSIVE` — the
+default spin-wait can make multithreading slower than one thread.
+
+Verification (tests/test_bootstrap.c): iid N(1, 2^2), n=2000,
+reps=4000 → bootstrap SE 0.0453 vs theory sigma/sqrt(n)=0.0447
+(ratio 1.013); AR(1) phi=0.8 → iid SE 0.0226 vs block(20) SE 0.0590
+(ratio 2.62; long-run theory 3.0); reps/SE/CI bitwise identical
+1 vs 4 threads and vs the all-cores default.
+
+Benchmark (4-core dev VM, `OMP_WAIT_POLICY=PASSIVE`, median):
+reps=20000, n=5000, block_len=20 (AR(1) data): 1 thread 0.198s ->
+4 threads 0.157s (1.26x, median of 5; SE 0.03606 both). Honest
+caveat: the dev VM CPU quota is ~1.5 cores (a pure-compute spin
+test also scales only ~1.44x at 4 threads) and timing variance is
+large, so this is a magnitude check, not a 4-core scaling claim.
 
 ## Method choices and honest limitations
 
@@ -169,7 +208,9 @@ src/arma.c                    AR (YW/OLS), ARMA CSS, AR/ARMA forecast
 src/garch.c                   GARCH(1,1) MLE + variance forecast
 src/kalman.c                  filter / RTS smoother / MLE / forecast
 src/adf.c                     ADF test
+src/bootstrap.c               moving block bootstrap (OpenMP)
 tests/test_acf_arma.c
 tests/test_garch_kalman.c
 tests/test_adf_forecast.c
+tests/test_bootstrap.c
 ```

@@ -22,6 +22,7 @@
  * copied data (numeric gradient for the first two, as before).
  */
 #include "bayes.h"
+#include "bayes_internal.h"
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
@@ -264,14 +265,57 @@ double bayes_batch_logpost(const double *theta, double *grad, void *ctx) {
     return -1e100; /* unreachable: family validated in _new */
 }
 
+/* Per-chain clone for parallel chains: shallow copy sharing the
+ * read-only data (y / Xt / Xrow / t_idx; the dispatch glm/hier ctx
+ * likewise point at the shared data), with private eta/resid scratch.
+ * Free with batch_clone_free, NOT bayes_batch_model_free (which would
+ * free the shared data). */
+static BayesBatchModel *batch_clone(const BayesBatchModel *m) {
+    BayesBatchModel *c = malloc(sizeof *c);
+    if (!c) return NULL;
+    *c = *m;
+    c->eta = c->resid = NULL;
+    if (!is_dispatch(m->family)) {
+        c->eta = malloc((size_t)m->n * sizeof(double));
+        c->resid = malloc((size_t)m->n * sizeof(double));
+        if (!c->eta || !c->resid) { free(c->eta); free(c->resid); free(c); return NULL; }
+    }
+    return c;
+}
+static void batch_clone_free(BayesBatchModel *c) {
+    if (!c) return;
+    free(c->eta); free(c->resid); free(c);   /* data is shared, not owned */
+}
+
 int bayes_nuts_sample_batch(BayesBatchModel *model,
                             const BayesNutsConfig *cfg, const double *init,
                             BayesNutsResult *out) {
     if (!model || !out) return -1;
     BayesNutsConfig c;
     if (cfg) c = *cfg;
-    else c = (BayesNutsConfig){0, 4, 1000, 1000, 10, 0.8, 2027, 0};
+    else c = (BayesNutsConfig){0, 4, 1000, 1000, 10, 0.8, 2027, 0, 0};
     c.dim = model->dim;                    /* cfg.dim ignored/overwritten */
     if (c.max_treedepth <= 0) c.max_treedepth = 10;
-    return bayes_nuts_sample(bayes_batch_logpost, model, &c, init, out);
+    if (c.chains <= 0) return -1;
+    /* Batch clones are thread-safe by construction, so parallel is the
+     * default here: n_threads <= 0 = all cores, 1 = sequential. */
+    c.n_threads = bayes_threads_default_parallel(c.n_threads, c.chains);
+    /* One clone per chain (not per thread): whichever thread runs a
+     * chain, its scratch is private. The original model is untouched. */
+    BayesBatchModel **clones = calloc(c.chains, sizeof *clones);
+    void **ctxs = calloc(c.chains, sizeof *ctxs);
+    if (!clones || !ctxs) { free(clones); free(ctxs); return -1; }
+    for (int i = 0; i < c.chains; i++) {
+        clones[i] = batch_clone(model);
+        if (!clones[i]) {
+            for (int k = 0; k < i; k++) batch_clone_free(clones[k]);
+            free(clones); free(ctxs);
+            return -1;
+        }
+        ctxs[i] = clones[i];
+    }
+    int rc = bayes_nuts_sample_ctxs(bayes_batch_logpost, NULL, ctxs, &c, init, out);
+    for (int i = 0; i < c.chains; i++) batch_clone_free(clones[i]);
+    free(clones); free(ctxs);
+    return rc;
 }

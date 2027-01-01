@@ -262,6 +262,7 @@ MlPipeline *ml_pipeline_fit(const double *X, const int *y, int n, int d,
         fc.min_samples_leaf = cfg.rf_min_samples_leaf > 0 ? cfg.rf_min_samples_leaf : 1;
         fc.max_features = 0; /* sqrt(d) */
         fc.bootstrap = 1;
+        fc.n_threads = 0; /* all cores */
         m->forest = ml_forest_classifier_fit(Z, y, n, d, classes, &fc, &rng);
         if (!m->forest) ok = 0;
     } else { /* GBM */

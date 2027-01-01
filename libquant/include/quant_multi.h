@@ -263,6 +263,32 @@ int quant_param_sweep(const QuantBar *bars, int n_bars, int n_assets,
                       const QuantMultiConfig2 *cfg,
                       QuantMultiStrategy strat, void *const *ctxs,
                       int n_params, QuantSweepRow *rows_out);
+/* Multithreaded variants (OpenMP build; OPENMP=0 runs them serially).
+   Unlike the batch/MC pricers these are OPT-IN: the plain functions
+   above keep their original sequential semantics, because whether a
+   strategy callback is thread-safe is the caller's knowledge, not
+   ours.  n_threads <= 0 = all cores, 1 = single-threaded.
+   quant_param_sweep_mt parallelises over parameter sets;
+   quant_walk_forward_mt parallelises each fold's train-window sweep
+   over parameter sets, while folds themselves stay sequential --
+   fold f's test run starts from the stitched OOS equity (cash) left
+   by fold f-1, so folds cannot run concurrently -- and each fold's
+   test run is sequential too.
+   THREAD-SAFETY REQUIREMENT: strat and ctxs must be safe to call
+   concurrently: each ctxs[p] is used by only one thread at a time
+   (give every parameter set its own ctx), but strat itself must
+   have no shared mutable state (no globals/statics it writes, no
+   shared scratch buffers).  Read-only shared data is fine.
+   Each parameter set is an independent backtest and rows are written
+   by index, so results are bitwise identical for any thread count.
+   On error the _mt sweep returns the lowest-index failing param's
+   code; rows for other params may already be filled (the sequential
+   version stops at the first failure). */
+int quant_param_sweep_mt(const QuantBar *bars, int n_bars, int n_assets,
+                         const QuantMultiConfig2 *cfg,
+                         QuantMultiStrategy strat, void *const *ctxs,
+                         int n_params, QuantSweepRow *rows_out,
+                         int n_threads);
 
 typedef struct {
   int n_folds;
@@ -280,6 +306,15 @@ int quant_walk_forward(const QuantBar *bars, int n_bars, int n_assets,
                        QuantMultiStrategy strat, void *const *ctxs,
                        int n_params, int train_len, int test_len, int step,
                        QuantWalkForwardResult *out);
+/* See quant_param_sweep_mt for the threading contract (opt-in,
+   thread-safe strat/ctxs required, bitwise thread-count invariant;
+   folds and test runs sequential due to cash stitching). */
+int quant_walk_forward_mt(const QuantBar *bars, int n_bars, int n_assets,
+                          const QuantMultiConfig2 *cfg,
+                          QuantMultiStrategy strat, void *const *ctxs,
+                          int n_params, int train_len, int test_len,
+                          int step, QuantWalkForwardResult *out,
+                          int n_threads);
 void quant_walk_forward_free(QuantWalkForwardResult *r);
 /* Simplified deflated Sharpe probability in [0,1].  ret: per-period
    returns (n>=3), n_trials>=1, sharpe_var: variance of Sharpe estimates

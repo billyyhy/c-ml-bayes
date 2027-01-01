@@ -1,4 +1,5 @@
 #include "bayes.h"
+#include "bayes_internal.h"
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
@@ -120,6 +121,54 @@ BayesVar bayes_logpmf_poisson_log(BayesTape *t, int y, BayesVar log_lambda){
 }
 
 /* ---------- HMC ---------- */
+/* One chain, self-contained (own RNG/scratch) so chains can run on
+ * separate threads. RNG seeded from hash(cfg->seed, c), init jitter
+ * included: output depends only on (cfg, c, init row c), never on
+ * thread count or scheduling. */
+static void hmc_run_chain(int c, BayesLogPost logpost, void *ctx,
+                          const BayesHmcConfig *cfg, const double *init,
+                          BayesHmcResult *out){
+    int dim = cfg->dim;
+    double *theta = malloc(dim*sizeof(double)), *grad = malloc(dim*sizeof(double));
+    double *tn = malloc(dim*sizeof(double)), *gn = malloc(dim*sizeof(double));
+    double *p = malloc(dim*sizeof(double)), *pn = malloc(dim*sizeof(double));
+    BayesRng rng; bayes_rng_seed(&rng, bayes_seed_derive(cfg->seed, (unsigned long long)c));
+    for (int j = 0; j < dim; j++)
+        theta[j] = init ? init[c*dim+j] : 0.5*bayes_rng_normal(&rng);
+    double lp = logpost(theta, grad, ctx);
+    int acc = 0, kept = 0, total = cfg->warmup + cfg->draws;
+    for (int it = 0; it < total; it++){
+        for (int j = 0; j < dim; j++){
+            p[j] = bayes_rng_normal(&rng);
+            tn[j] = theta[j];
+            pn[j] = p[j] + 0.5*cfg->step_size*grad[j];
+        }
+        double lpn = lp;
+        for (int l = 0; l < cfg->leapfrog; l++){
+            for (int j = 0; j < dim; j++) tn[j] += cfg->step_size*pn[j];
+            lpn = logpost(tn, gn, ctx);
+            if (l < cfg->leapfrog-1)
+                for (int j = 0; j < dim; j++) pn[j] += cfg->step_size*gn[j];
+        }
+        double Hold = -lp, Hnew = -lpn;
+        for (int j = 0; j < dim; j++){
+            pn[j] = -(pn[j] + 0.5*cfg->step_size*gn[j]);
+            Hold += 0.5*p[j]*p[j]; Hnew += 0.5*pn[j]*pn[j];
+        }
+        if (!isfinite(Hnew) || fabs(Hnew-Hold) > 1000.0) out->divergences[c]++;
+        if (log(bayes_rng_uniform(&rng)) < Hold-Hnew){
+            memcpy(theta, tn, dim*sizeof(double));
+            memcpy(grad, gn, dim*sizeof(double));
+            lp = lpn; acc++;
+        }
+        if (it >= cfg->warmup){
+            memcpy(&out->draws[((size_t)c*cfg->draws+kept)*dim], theta, dim*sizeof(double));
+            kept++;
+        }
+    }
+    out->accept_rate[c] = (double)acc/total;
+    free(theta); free(grad); free(tn); free(gn); free(p); free(pn);
+}
 int bayes_hmc_sample(BayesLogPost logpost, void *ctx,
                      const BayesHmcConfig *cfg, const double *init,
                      BayesHmcResult *out){
@@ -128,47 +177,13 @@ int bayes_hmc_sample(BayesLogPost logpost, void *ctx,
     out->draws = malloc((size_t)cfg->chains*cfg->draws*dim*sizeof(double));
     out->accept_rate = malloc(cfg->chains*sizeof(double));
     out->divergences = calloc(cfg->chains, sizeof(int));
-    double *theta = malloc(dim*sizeof(double)), *grad = malloc(dim*sizeof(double));
-    double *tn = malloc(dim*sizeof(double)), *gn = malloc(dim*sizeof(double));
-    double *p = malloc(dim*sizeof(double)), *pn = malloc(dim*sizeof(double));
-    BayesRng rng; bayes_rng_seed(&rng, cfg->seed);
-    for (int c = 0; c < cfg->chains; c++){
-        for (int j = 0; j < dim; j++)
-            theta[j] = init ? init[c*dim+j] : 0.5*bayes_rng_normal(&rng);
-        double lp = logpost(theta, grad, ctx);
-        int acc = 0, kept = 0, total = cfg->warmup + cfg->draws;
-        for (int it = 0; it < total; it++){
-            for (int j = 0; j < dim; j++){
-                p[j] = bayes_rng_normal(&rng);
-                tn[j] = theta[j];
-                pn[j] = p[j] + 0.5*cfg->step_size*grad[j];
-            }
-            double lpn = lp;
-            for (int l = 0; l < cfg->leapfrog; l++){
-                for (int j = 0; j < dim; j++) tn[j] += cfg->step_size*pn[j];
-                lpn = logpost(tn, gn, ctx);
-                if (l < cfg->leapfrog-1)
-                    for (int j = 0; j < dim; j++) pn[j] += cfg->step_size*gn[j];
-            }
-            double Hold = -lp, Hnew = -lpn;
-            for (int j = 0; j < dim; j++){
-                pn[j] = -(pn[j] + 0.5*cfg->step_size*gn[j]);
-                Hold += 0.5*p[j]*p[j]; Hnew += 0.5*pn[j]*pn[j];
-            }
-            if (!isfinite(Hnew) || fabs(Hnew-Hold) > 1000.0) out->divergences[c]++;
-            if (log(bayes_rng_uniform(&rng)) < Hold-Hnew){
-                memcpy(theta, tn, dim*sizeof(double));
-                memcpy(grad, gn, dim*sizeof(double));
-                lp = lpn; acc++;
-            }
-            if (it >= cfg->warmup){
-                memcpy(&out->draws[((size_t)c*cfg->draws+kept)*dim], theta, dim*sizeof(double));
-                kept++;
-            }
-        }
-        out->accept_rate[c] = (double)acc/total;
-    }
-    free(theta); free(grad); free(tn); free(gn); free(p); free(pn);
+    /* Parallel only on explicit opt-in (n_threads > 1): the caller's
+     * logpost/ctx may not be thread-safe. Without OpenMP the pragma
+     * is ignored and results are identical, just sequential. */
+    int nt = bayes_threads_optin(cfg->n_threads, cfg->chains);
+#pragma omp parallel for schedule(static) num_threads(nt)
+    for (int c = 0; c < cfg->chains; c++)
+        hmc_run_chain(c, logpost, ctx, cfg, init, out);
     return 0;
 }
 void bayes_hmc_result_free(BayesHmcResult *r){

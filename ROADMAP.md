@@ -27,6 +27,13 @@ is called done. No parity claims with scikit-learn / PyTorch / Stan.
   local level/trend, ADF test, forecast intervals (coverage-tested).
 - **libstats** — Kaplan-Meier/Greenwood, log-rank, Cox PH (Efron),
   Weibull/lognormal censored MLE, reliability/MTBF.
+- **Multithreading (OpenMP, optional)** — parallel chains/SBC
+  (libbayes), batch pricing/MC blocks/param sweep/walk-forward
+  train sweeps (libquant), random forest + CV folds (libml),
+  block bootstrap (libts), KM/Cox bootstrap (libstats). Per-unit
+  seed splitting: bitwise identical at any thread count;
+  `OPENMP=0` pure-libm build; callback entry points single-
+  threaded by default with opt-in `_mt` variants.
 - **CI + benchmarks** — GitHub Actions runs all six test suites;
   benchmarks/ records baselines.
 - **libplot** — dependency-free SVG plotting (line/scatter/bar/

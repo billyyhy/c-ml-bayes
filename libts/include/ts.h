@@ -236,6 +236,48 @@ int ts_adf(const double *y, int n, int lags, int trend_type,
 int ts_forecast_interval(const double *mean, const double *var, int h,
                          double level, double *lo_out, double *hi_out);
 
+/* ---------------- moving block bootstrap ---------------- */
+/* Circular moving block bootstrap for the sample mean.
+ *
+ * Each replication builds a resample of length n by concatenating
+ * blocks of length block_len whose start indices are drawn uniformly
+ * from 0..n-1, wrapping around the end of the series (circular
+ * blocks, so every observation is equally likely to appear and no
+ * end-effects shrink the effective sample); the last block is
+ * truncated so the resample has exactly n values. The statistic is
+ * the resample mean. block_len = 1 reduces exactly to the iid
+ * (ordinary nonparametric) bootstrap, which understates the SE of
+ * the mean under positive autocorrelation; choose block_len large
+ * enough to span the dependence (common rules of thumb scale like
+ * n^(1/3), tuned to the autocorrelation decay -- the choice matters
+ * and is the caller's).
+ *
+ * Outputs (any of reps_out / se_out / ci_lo / ci_hi may be NULL):
+ *   reps_out[reps]  bootstrap replicate means, in replication order
+ *   *se_out         bootstrap standard error: sample sd (ddof=1) of
+ *                   the replicate means
+ *   *ci_lo, *ci_hi  percentile interval at the given level (e.g.
+ *                   0.95): type-7 linear-interpolation quantiles of
+ *                   the replicates at (1-level)/2 and 1-(1-level)/2.
+ *                   This is the plain percentile interval, not BCa
+ *                   or studentised.
+ *
+ * Parallelism / determinism: replications run in parallel under
+ * OpenMP (n_threads <= 0 = all cores, 1 = sequential, >1 capped at
+ * the OpenMP maximum and at reps; ignored in OPENMP=0 builds).
+ * Replication r uses its own RNG seeded by a splitmix64-style
+ * derivation from (seed, r) and writes only reps_out[r]; SE and CI
+ * are merged sequentially in replication order. Results are
+ * therefore bitwise identical for any thread count.
+ *
+ * Returns 0 on success, -1 on bad input (n < 2, reps < 2,
+ * block_len outside [1, n], level outside (0,1), non-finite y),
+ * -2 on allocation failure. Cost is O(reps * n). */
+int ts_block_bootstrap_mean(const double *y, int n, int block_len,
+                            int reps, uint64_t seed, int n_threads,
+                            double *reps_out, double *se_out,
+                            double *ci_lo, double *ci_hi, double level);
+
 #ifdef __cplusplus
 }
 #endif

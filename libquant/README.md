@@ -1,6 +1,7 @@
 # libquant
 
-Quantitative finance in pure C (libm only): vanilla and exotic
+Quantitative finance in pure C (libm only, plus optional OpenMP
+multithreading -- see below): vanilla and exotic
 options, volatility surface, performance metrics, no-lookahead
 single/multi-asset backtest engines, portfolio optimization, and
 the core mathematics of buy-side/sell-side algo trading (execution
@@ -126,6 +127,58 @@ models, not a production trading system; no broker connection.
   and `tearsheet`
   (loads the optional tearsheet .so).
 
+## Multithreading (OpenMP, optional)
+
+Built with OpenMP by default (`OPENMP ?= 1` in the Makefile;
+`OMPFLAGS=-fopenmp` is kept separate from `CFLAGS` so a CI
+`CFLAGS="-O2 -Wall -Wextra -Iinclude"` override does not lose it).
+`make OPENMP=0` gives a pure-libm build with no libgomp dependency:
+the `_mt` entry points still exist and run single-threaded, with
+identical results. Toggling `OPENMP` requires `make clean` first
+(objects are not rebuilt on flag changes). The optional tearsheet
+module does not use OpenMP.
+
+Two policies, by who owns the thread-safety knowledge:
+
+- **Parallel by default** (pure computation, no callbacks):
+  `quant_bs_batch_strikes` / `quant_bs_batch_arrays` and the Monte
+  Carlo pricers `quant_asian_arithmetic_mc` / `quant_heston_call_mc`.
+  Their `_mt` variants take `n_threads` (<= 0 = all cores, honouring
+  `OMP_NUM_THREADS`; 1 = single-threaded); the plain functions are
+  the `_mt` versions with `n_threads <= 0`. BS batches under 32768
+  elements never spawn threads (~0.27 ms of serial work at
+  ~8 ns/element; OpenMP wake-up is tens of us on dedicated cores
+  but up to ~1 ms on shared/quota VMs, where it would eat the gain).
+- **Opt-in only** (strategy callbacks): `quant_param_sweep_mt` /
+  `quant_walk_forward_mt` parallelise over parameter sets (for
+  walk-forward, each fold's train sweep; folds and test runs stay
+  sequential because each fold's test run starts from the stitched
+  OOS cash of the previous fold). The plain `quant_param_sweep` /
+  `quant_walk_forward` keep their original sequential semantics.
+  The `_mt` versions require a thread-safe strategy: one ctx per
+  parameter set and no shared mutable state in the callback. From
+  Python, `param_sweep` / `walk_forward` stay single-threaded
+  (`n_threads` must be 1; anything else raises) because Python
+  strategy callbacks are not thread-safe; `bs_call_batch` does take
+  `n_threads` (default 0 = all cores) since it is pure C.
+
+Determinism: results are **bitwise identical for any thread count**.
+BS batch uses fixed 1024-element blocks (a plain parallel-for would
+move the vectoriser's scalar epilogue to chunk boundaries, where
+scalar libm `log`/`erfc` differ from libmvec by ~1 ulp); Monte Carlo
+splits antithetic pairs into fixed 1024-pair blocks, each with its
+own RNG seeded `splitmix64(seed + block_index)`, merging block
+partial sums in block order; sweep rows are written by parameter
+index. One honest caveat: the MC block seed splitting means the
+same seed no longer reproduces the pre-multithreading single-stream
+result bit-for-bit -- the estimator and its statistical properties
+are unchanged, but the particular draws differ.
+
+Tip: for sporadic calls set `OMP_WAIT_POLICY=PASSIVE` so idle
+OpenMP threads sleep instead of spin-waiting on your cores between
+calls (the default spin can steal CPU from the calling process,
+which matters when e.g. Python/numpy work happens between calls).
+
 ## Usage
 
 ```c
@@ -181,7 +234,10 @@ literature value (err 4e-7) and vs Heston Monte Carlo within
 stderr+bias allowance, Merton COS vs analytic series 5e-13, VG
 COS/Lewis/Carr-Madan mutually consistent, put-call parity under COS
 3e-11 worst across models, COS Greeks vs finite differences and
-analytic Black-Scholes Greeks. ASan/UBSan clean. All seeds reported; Monte Carlo stderr excludes discretisation
+analytic Black-Scholes Greeks. Multithreading (`tests/test_mt.c`): BS batch, Asian/Heston MC and
+param-sweep/walk-forward results bitwise identical at 1 vs 4 threads
+vs the sequential/default entry points, in OpenMP, CI-CFLAGS and
+OPENMP=0 builds. ASan/UBSan clean. All seeds reported; Monte Carlo stderr excludes discretisation
 bias, which is documented per function.
 
 ## Limitations (honest)

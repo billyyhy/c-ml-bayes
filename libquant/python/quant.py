@@ -126,6 +126,10 @@ if _HAS_BATCH:
     _lib.quant_bs_batch_arrays.argtypes = [_dp] * 6 + [
         ctypes.POINTER(_i), _dp, _i]
     _lib.quant_bs_batch_arrays.restype = None
+    if hasattr(_lib, "quant_bs_batch_strikes_mt"):
+        _lib.quant_bs_batch_strikes_mt.argtypes = (
+            [_dp, _i] + [_d] * 5 + [_i, _dp, _i])
+        _lib.quant_bs_batch_strikes_mt.restype = None
     _lib.quant_backtest_multi_weights.argtypes = [
         ctypes.POINTER(_Bar), _i, _i, ctypes.POINTER(_MultiConfig), _dp,
         ctypes.POINTER(_MultiResult)]
@@ -162,20 +166,35 @@ def bs_put(S, K, T, sigma, r=0.0, q=0.0):
     return _lib.quant_bs_put(S, K, T, r, q, sigma)
 
 
-def bs_call_batch(K, S, T, sigma, r=0.0, q=0.0, is_call=True):
+def bs_call_batch(K, S, T, sigma, r=0.0, q=0.0, is_call=True,
+                  n_threads=0):
     """Black-Scholes prices for an array of strikes K (scalar S, T, sigma,
     r, q) in one C call; returns a float64 ndarray shaped like K.
     Vectorized fast-math loop: agrees with bs_call/bs_put to ~1e-13
     (not bit-exact); T<=0 intrinsic, sigma<=0 discounted intrinsic.
-    NaN/Inf inputs are unspecified -- validate first."""
+    NaN/Inf inputs are unspecified -- validate first.
+    n_threads: 0 (default) = all cores, 1 = single-threaded; results
+    are bitwise identical for any thread count.  Batches under 32768
+    strikes run single-threaded regardless (thread wake-up would not
+    pay).  Pure C computation, no Python callback, so this is safe to
+    parallelise -- unlike param_sweep/walk_forward below."""
     if not _HAS_BATCH:
         raise RuntimeError("libquant.so lacks batch API; rebuild libquant")
     k = np.ascontiguousarray(np.asarray(K, dtype=np.float64))
     out = np.empty(k.shape, dtype=np.float64)
     if k.size:
-        _lib.quant_bs_batch_strikes(
-            _ptr(k.ravel()), k.size, float(S), float(T), float(r),
-            float(q), float(sigma), int(is_call), _ptr(out.ravel()))
+        if hasattr(_lib, "quant_bs_batch_strikes_mt"):
+            _lib.quant_bs_batch_strikes_mt(
+                _ptr(k.ravel()), k.size, float(S), float(T), float(r),
+                float(q), float(sigma), int(is_call), _ptr(out.ravel()),
+                int(n_threads))
+        elif int(n_threads) in (0, 1):
+            _lib.quant_bs_batch_strikes(
+                _ptr(k.ravel()), k.size, float(S), float(T), float(r),
+                float(q), float(sigma), int(is_call), _ptr(out.ravel()))
+        else:
+            raise RuntimeError(
+                "libquant.so lacks quant_bs_batch_strikes_mt; rebuild")
     return out
 
 
@@ -733,11 +752,29 @@ def backtest_multi2(bars, strategy, **kwargs):
         _lib.quant_backtest_multi2_free(ctypes.byref(res))
 
 
-def param_sweep(bars, strategy_factory, params, **kwargs):
+def _check_py_n_threads(n_threads, fname):
+    # Python strategy callbacks run under the GIL via ctypes and the
+    # strategy objects are not guaranteed thread-safe, so the Python
+    # sweep/walk-forward paths stay single-threaded.  The C library
+    # has quant_param_sweep_mt / quant_walk_forward_mt for C callbacks
+    # that are thread-safe; they are deliberately not used here.
+    if int(n_threads) != 1:
+        raise ValueError(
+            f"{fname}: n_threads={n_threads} not supported from Python: "
+            "strategy callbacks are Python callables (GIL, not "
+            "guaranteed thread-safe), so this path is single-threaded. "
+            "The C quant_param_sweep_mt/quant_walk_forward_mt exist for "
+            "thread-safe C callbacks only.")
+
+
+def param_sweep(bars, strategy_factory, params, n_threads=1, **kwargs):
     """Run backtest_multi2 per parameter; strategy_factory(param) returns
     a strategy callable. Returns list of dicts (param, sharpe, ann_return,
     max_drawdown, final_equity). Full-sample: overfitting risk, see
-    walk_forward / deflated_sharpe."""
+    walk_forward / deflated_sharpe.
+    Single-threaded: Python strategy callbacks are not thread-safe
+    (see _check_py_n_threads); n_threads must be 1."""
+    _check_py_n_threads(n_threads, "param_sweep")
     if not _HAS_MULTI2:
         raise RuntimeError("libquant.so lacks quant_param_sweep; rebuild")
     # Implemented via repeated backtest_multi2 for callback simplicity;
@@ -756,14 +793,17 @@ def param_sweep(bars, strategy_factory, params, **kwargs):
 
 
 def walk_forward(bars, strategy_factory, params, train_len, test_len,
-                 step=None, **kwargs):
+                 step=None, n_threads=1, **kwargs):
     """Walk-forward: per fold pick best train-Sharpe param (selection on
     train window only), evaluate on the following test window, stitch
     OOS equity. strategy_factory(param) -> strategy; NOTE the strategy
     sees history truncated within each window (indices restart).
     Returns dict(best_param, train_sharpe, test_sharpe, oos_equity,
     oos_sharpe, oos_ann_return, oos_max_drawdown, mean_train_test_gap,
-    deflated_sharpe)."""
+    deflated_sharpe).
+    Single-threaded: Python strategy callbacks are not thread-safe
+    (see _check_py_n_threads); n_threads must be 1."""
+    _check_py_n_threads(n_threads, "walk_forward")
     if not _HAS_MULTI2:
         raise RuntimeError("libquant.so lacks quant_walk_forward; rebuild")
     a = _bars3d(bars)

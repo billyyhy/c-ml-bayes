@@ -275,6 +275,49 @@ all-reduce + 容錯嘅工程量同收益唔成比例，仲會引入結果唔可�
 | 百萬行速度 | 慢過（單機、double、無 cache 極致優化） | 快好多 |
 
 
+## 多線程：Random Forest + CV（2027-01-01）
+
+- **Random forest 並行**：`MlForestConfig` 尾加 `n_threads`
+  （`<=0` = 全 cores，預設；`1` = 單線程；舊 positional init
+  自動零填 = 預設並行）。樹與樹之間並行 build；predict/proba
+  喺大 n（>=512 rows）按 rows 並行。Python
+  `RandomForestClassifier/Regressor(..., n_threads=0)` 同義。
+- **Bitwise 同線程數無關**：每棵樹有獨立 `MlRng`，seed 喺並行
+  之前由傳入 rng 順序衍生（splitmix64 式分流），bootstrap
+  sample 同 feature subsampling 都用 per-tree rng；OOB votes 同
+  predict 求和按 row 內樹順序合併，浮點和順序固定。測試
+  （tests/test_mt.c）：classifier + regressor 1 vs 4 vs 全 cores
+  predictions/proba/OOB 全部 bitwise 一致。
+- **行為改變（老實講明）**：seed 分流之後，同一 seed 嘅 forest
+  同舊版單一 rng stream 嘅結果唔同；同 seed 喺任何線程數重跑
+  就完全重現。舊測試嘅統計性斷言（accuracy/OOB 範圍）不受影響。
+- **CV 並行**：新增 `ml_cross_val_score_mt(..., n_threads)`
+  （參數放最後；`<=0` 全 cores），並行 over folds，每 fold
+  獨立 train/test buffer，scores 同 mean 同單線程
+  `ml_cross_val_score` bitwise 一致（mean 按 fold 順序合併）。
+  **score_fn + ctx 必須 thread-safe**：唔好跨 fold 共用一個
+  `MlRng`，喺 score_fn 內 seed per-fold rng；fold 內再 fit
+  並行模型會 nested（OpenMP 預設唔開 nested，內層變單線程），
+  建議內層 `n_threads=1` 避免 oversubscription。舊
+  `ml_cross_val_score` 保留順序語意。Python `cross_val_score`
+  係 Python estimator loop，唔假設 thread-safe，**唔並行**
+  （docstring 講明）；要喺 Python 用多核就俾 forest
+  `n_threads=0`。
+- **開關**：跟 GBM 同一模式，Makefile `OPENMP=1` 預設開，
+  `OPENMP=0` 純 libm（結果 bitwise 相同，只係單線程；切換要
+  `make clean`）。Quota 受限容器記得
+  `OMP_WAIT_POLICY=PASSIVE`，預設 spin-wait 可以慢過單線程
+  （見 Phase F benchmark 警告）。
+- Benchmark（dev VM 4 cores，`OMP_WAIT_POLICY=PASSIVE`，中位數）：
+  RF classifier n=20000、d=20、200 trees（unlimited depth、
+  min_samples_leaf=2）1 thread 70.2s -> 4 threads 49.5s（1.42x，
+  OOB 0.9206 兩邊相同）；CV k=8（n=3000、d=10、每 fold RF
+  40 trees、內層單線程）1 thread 10.1s -> 4 threads 7.4s
+  （1.36x，mean 0.9580 相同）。**老實警告**：dev VM CPU quota
+  約 1.5 cores（純 compute spin test 4 threads 都只係 ~1.44x），
+  所以呢度嘅加速已接近 quota 上限，唔代表真 4 核機器嘅
+  scaling；timing variance 亦大，中位數只作量級參考。
+
 ## 誠實邊界（未有 / 簡化）
 - Tensor：只有 double、只有 CPU、matmul/transpose 只支援 2D
   （batched matmul 只支援 3D）、無 slicing/view（reshape/permute
@@ -295,7 +338,7 @@ all-reduce + 容錯嘅工程量同收益唔成比例，仲會引入結果唔可�
   但百萬行仍慢過 LightGBM/XGBoost；無 sample weight、無
   interaction constraints、無 quantile/custom objective
 - 無 GPU、無 BLAS（matmul 係 naive triple loop，大 matrix 會慢過
-  PyTorch 好多）；多線程只有 histogram GBM（OpenMP，可關）
+  PyTorch 好多）；多線程有 histogram GBM、random forest、CV folds（OpenMP，可關）
 - API 唔跟 PyTorch/sklearn 簽名，係 C 風格重新設計
 - Python binding 未覆蓋：tensor/autodiff、conv/attention/embedding
   等 deep 層（C only）；ctypes 每次 call 有固定 overhead，
