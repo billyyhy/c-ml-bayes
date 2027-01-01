@@ -1,0 +1,11 @@
+*.o
+*.a
+*.so
+__pycache__/
+test_bayes
+test_nuts
+test_phase3
+test_phase4
+test_libml
+test_phaseb
+test_phasec

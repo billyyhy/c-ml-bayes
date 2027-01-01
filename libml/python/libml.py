@@ -1,0 +1,381 @@
+"""ctypes binding for libml (Phase D) - sklearn-style API.
+
+Covers classical ML, trees/forests/boosting, metrics, CV helpers and
+an MLP (C-side helper, one fit call). The tensor/autodiff and deep
+layers (conv/attention/embedding) are NOT bound: driving the graph
+op-by-op across ctypes would be slow and error-prone; use them from C.
+Memory: model handles are freed via __del__/close(); numpy arrays are
+copied to contiguous float64/int32 at the boundary.
+"""
+import ctypes, os
+import numpy as np
+
+_lib = ctypes.CDLL(os.path.join(os.path.dirname(__file__), "..", "libml.so"))
+DP = ctypes.POINTER(ctypes.c_double)
+IP = ctypes.POINTER(ctypes.c_int)
+VP = ctypes.c_void_p
+
+class _Rng(ctypes.Structure):
+    _fields_ = [("s", ctypes.c_ulonglong), ("spare", ctypes.c_double),
+                ("has_spare", ctypes.c_int)]
+
+class _Scaler(ctypes.Structure):
+    _fields_ = [("mean", DP), ("scale", DP), ("d", ctypes.c_int)]
+
+class _TreeConfig(ctypes.Structure):
+    _fields_ = [("max_depth", ctypes.c_int), ("min_samples_leaf", ctypes.c_int),
+                ("max_features", ctypes.c_int), ("criterion", ctypes.c_int)]
+
+class _ForestConfig(ctypes.Structure):
+    _fields_ = [("n_estimators", ctypes.c_int), ("max_depth", ctypes.c_int),
+                ("min_samples_leaf", ctypes.c_int), ("max_features", ctypes.c_int),
+                ("bootstrap", ctypes.c_int)]
+
+class _GbmConfig(ctypes.Structure):
+    _fields_ = [("n_estimators", ctypes.c_int), ("learning_rate", ctypes.c_double),
+                ("max_depth", ctypes.c_int), ("min_samples_leaf", ctypes.c_int),
+                ("subsample", ctypes.c_double)]
+
+class _MlpConfig(ctypes.Structure):
+    _fields_ = [("hidden", IP), ("n_hidden", ctypes.c_int),
+                ("lr", ctypes.c_double), ("epochs", ctypes.c_int),
+                ("l2", ctypes.c_double), ("seed", ctypes.c_ulonglong)]
+
+def _rng(seed):
+    r = _Rng(); _lib.ml_rng_seed(ctypes.byref(r), seed); return r
+
+def _X(X):
+    X = np.ascontiguousarray(X, dtype=np.float64)
+    if X.ndim != 2: raise ValueError("X must be 2D")
+    return X
+
+def _dp(a): return a.ctypes.data_as(DP)
+def _ip(a): return a.ctypes.data_as(IP)
+
+# ---------------- preprocessing / splitting ----------------
+class StandardScaler:
+    def fit(self, X):
+        X = _X(X); self._s = _Scaler()
+        _lib.ml_scaler_fit(ctypes.byref(self._s), _dp(X), X.shape[0], X.shape[1])
+        self.mean_ = np.ctypeslib.as_array(self._s.mean, shape=(X.shape[1],)).copy()
+        self.scale_ = np.ctypeslib.as_array(self._s.scale, shape=(X.shape[1],)).copy()
+        return self
+    def transform(self, X):
+        X = _X(X).copy()
+        _lib.ml_scaler_transform(ctypes.byref(self._s), _dp(X), X.shape[0])
+        return X
+    def fit_transform(self, X): return self.fit(X).transform(X)
+    def __del__(self):
+        if hasattr(self, "_s"): _lib.ml_scaler_free(ctypes.byref(self._s))
+
+def train_test_split(X, y, test_size=0.25, seed=2027):
+    X, y = _X(X), np.asarray(y); n = X.shape[0]
+    tr, te = np.empty(n, np.int32), np.empty(n, np.int32)
+    ntr, nte = ctypes.c_int(), ctypes.c_int(); rng = _rng(seed)
+    _lib.ml_train_test_split(n, test_size, ctypes.byref(rng),
+                             _ip(tr), ctypes.byref(ntr), _ip(te), ctypes.byref(nte))
+    tr, te = tr[:ntr.value], te[:nte.value]
+    return X[tr], X[te], y[tr], y[te]
+
+# ---------------- linear models ----------------
+class LinearRegression:
+    def __init__(self, alpha=0.0): self.alpha = alpha  # alpha>0 -> Ridge
+    def fit(self, X, y):
+        X, y = _X(X), np.ascontiguousarray(y, dtype=np.float64)
+        self.coef_ = np.empty(X.shape[1]); inter = ctypes.c_double()
+        rc = _lib.ml_linear_regression_fit(_dp(X), _dp(y), X.shape[0], X.shape[1],
+                                           self.alpha, _dp(self.coef_), ctypes.byref(inter))
+        if rc != 0: raise np.linalg.LinAlgError("singular design matrix")
+        self.intercept_ = inter.value; return self
+    def predict(self, X):
+        X = _X(X); out = np.empty(X.shape[0])
+        _lib.ml_linear_predict(_dp(X), X.shape[0], X.shape[1],
+                               _dp(self.coef_), self.intercept_, _dp(out))
+        return out
+    def score(self, X, y): return r2_score(y, self.predict(X))
+
+class Ridge(LinearRegression):
+    def __init__(self, alpha=1.0): super().__init__(alpha)
+
+class LogisticRegression:
+    def __init__(self, lr=0.1, max_iter=1000, l2=1e-4):
+        self.lr, self.max_iter, self.l2 = lr, max_iter, l2
+    def fit(self, X, y):
+        X = _X(X); y = np.ascontiguousarray(y, dtype=np.int32)
+        self.coef_ = np.empty(X.shape[1]); inter = ctypes.c_double()
+        _lib.ml_logistic_regression_fit(_dp(X), _ip(y), X.shape[0], X.shape[1],
+                                        self.lr, self.max_iter, self.l2,
+                                        _dp(self.coef_), ctypes.byref(inter))
+        self.intercept_ = inter.value; return self
+    def predict_proba(self, X):
+        X = _X(X); p = np.empty(X.shape[0])
+        _lib.ml_logistic_predict_proba(_dp(X), X.shape[0], X.shape[1],
+                                       _dp(self.coef_), self.intercept_, _dp(p))
+        return np.column_stack([1-p, p])
+    def predict(self, X): return (self.predict_proba(X)[:, 1] >= 0.5).astype(int)
+    def score(self, X, y): return accuracy_score(y, self.predict(X))
+
+# ---------------- clustering / PCA ----------------
+class KMeans:
+    def __init__(self, n_clusters=8, max_iter=300, seed=2027):
+        self.k, self.max_iter, self.seed = n_clusters, max_iter, seed
+    def fit(self, X):
+        X = _X(X); n, d = X.shape
+        self.cluster_centers_ = np.empty((self.k, d))
+        self.labels_ = np.empty(n, np.int32); inertia = ctypes.c_double()
+        rng = _rng(self.seed)
+        _lib.ml_kmeans(_dp(X), n, d, self.k, self.max_iter, ctypes.byref(rng),
+                       _dp(self.cluster_centers_), _ip(self.labels_),
+                       ctypes.byref(inertia))
+        self.inertia_ = inertia.value; return self
+    def predict(self, X):
+        X = _X(X)
+        d2 = ((X[:, None, :] - self.cluster_centers_[None])**2).sum(-1)
+        return d2.argmin(1)
+
+class PCA:
+    def __init__(self, n_components=None): self.k = n_components
+    def fit(self, X):
+        X = _X(X); n, d = X.shape; k = self.k or d
+        comp = np.empty((d, d)); ratio = np.empty(d); mean = np.empty(d)
+        _lib.ml_pca(_dp(X), n, d, _dp(comp), _dp(ratio), _dp(mean))
+        self.components_ = comp[:k]; self.explained_variance_ratio_ = ratio[:k]
+        self.mean_ = mean; self._comp_full, self.k = comp, k; return self
+    def transform(self, X):
+        X = _X(X); out = np.empty((X.shape[0], self.k))
+        _lib.ml_pca_transform(_dp(X), X.shape[0], X.shape[1], _dp(self.mean_),
+                              _dp(self._comp_full), self.k, _dp(out))
+        return out
+    def fit_transform(self, X): return self.fit(X).transform(X)
+
+# ---------------- trees / forest / boosting ----------------
+class _HandleModel:
+    _free = None
+    def close(self):
+        if getattr(self, "_h", None):
+            getattr(_lib, self._free)(self._h); self._h = None
+    def __del__(self): self.close()
+
+class DecisionTreeClassifier(_HandleModel):
+    _free = "ml_tree_free"
+    def __init__(self, max_depth=-1, min_samples_leaf=1, max_features=0,
+                 criterion="gini", seed=2027):
+        self.cfg = _TreeConfig(max_depth, min_samples_leaf, max_features,
+                               {"gini": 0, "entropy": 1}[criterion]); self.seed = seed
+    def fit(self, X, y):
+        X = _X(X); y = np.ascontiguousarray(y, dtype=np.int32)
+        self.classes_ = np.unique(y); self._ncls = int(y.max())+1; rng = _rng(self.seed)
+        self._h = _lib.ml_tree_classifier_fit(_dp(X), _ip(y), X.shape[0], X.shape[1],
+                                              self._ncls, ctypes.byref(self.cfg),
+                                              ctypes.byref(rng))
+        return self
+    def predict_proba(self, X):
+        X = _X(X); out = np.empty((X.shape[0], self._ncls))
+        _lib.ml_tree_predict_proba(self._h, _dp(X), X.shape[0], _dp(out)); return out
+    def predict(self, X): return self.predict_proba(X).argmax(1)
+    def score(self, X, y): return accuracy_score(y, self.predict(X))
+
+class DecisionTreeRegressor(_HandleModel):
+    _free = "ml_tree_free"
+    def __init__(self, max_depth=-1, min_samples_leaf=1, max_features=0, seed=2027):
+        self.cfg = _TreeConfig(max_depth, min_samples_leaf, max_features, 2)
+        self.seed = seed
+    def fit(self, X, y):
+        X = _X(X); y = np.ascontiguousarray(y, dtype=np.float64); rng = _rng(self.seed)
+        self._h = _lib.ml_tree_regressor_fit(_dp(X), _dp(y), X.shape[0], X.shape[1],
+                                             ctypes.byref(self.cfg), ctypes.byref(rng))
+        return self
+    def predict(self, X):
+        X = _X(X); out = np.empty(X.shape[0])
+        _lib.ml_tree_predict(self._h, _dp(X), X.shape[0], _dp(out)); return out
+    def score(self, X, y): return r2_score(y, self.predict(X))
+
+class RandomForestClassifier(_HandleModel):
+    _free = "ml_forest_free"
+    def __init__(self, n_estimators=100, max_depth=-1, min_samples_leaf=1,
+                 max_features=0, bootstrap=True, seed=2027):
+        self.cfg = _ForestConfig(n_estimators, max_depth, min_samples_leaf,
+                                 max_features, 1 if bootstrap else 0); self.seed = seed
+    def fit(self, X, y):
+        X = _X(X); y = np.ascontiguousarray(y, dtype=np.int32)
+        self._ncls = int(y.max())+1; rng = _rng(self.seed)
+        self._h = _lib.ml_forest_classifier_fit(_dp(X), _ip(y), X.shape[0], X.shape[1],
+                                                self._ncls, ctypes.byref(self.cfg),
+                                                ctypes.byref(rng))
+        self.oob_score_ = _lib.ml_forest_oob_score(self._h); return self
+    def predict_proba(self, X):
+        X = _X(X); out = np.empty((X.shape[0], self._ncls))
+        _lib.ml_forest_predict_proba(self._h, _dp(X), X.shape[0], _dp(out)); return out
+    def predict(self, X): return self.predict_proba(X).argmax(1)
+    def score(self, X, y): return accuracy_score(y, self.predict(X))
+
+class RandomForestRegressor(_HandleModel):
+    _free = "ml_forest_free"
+    def __init__(self, n_estimators=100, max_depth=-1, min_samples_leaf=1,
+                 max_features=0, bootstrap=True, seed=2027):
+        self.cfg = _ForestConfig(n_estimators, max_depth, min_samples_leaf,
+                                 max_features, 1 if bootstrap else 0); self.seed = seed
+    def fit(self, X, y):
+        X = _X(X); y = np.ascontiguousarray(y, dtype=np.float64); rng = _rng(self.seed)
+        self._h = _lib.ml_forest_regressor_fit(_dp(X), _dp(y), X.shape[0], X.shape[1],
+                                               ctypes.byref(self.cfg), ctypes.byref(rng))
+        return self
+    def predict(self, X):
+        X = _X(X); out = np.empty(X.shape[0])
+        _lib.ml_forest_predict(self._h, _dp(X), X.shape[0], _dp(out)); return out
+    def score(self, X, y): return r2_score(y, self.predict(X))
+
+class GradientBoostingClassifier(_HandleModel):
+    _free = "ml_gbm_free"
+    def __init__(self, n_estimators=100, learning_rate=0.1, max_depth=3,
+                 min_samples_leaf=1, subsample=1.0, seed=2027):
+        self.cfg = _GbmConfig(n_estimators, learning_rate, max_depth,
+                              min_samples_leaf, subsample); self.seed = seed
+    def fit(self, X, y):
+        X = _X(X); y = np.ascontiguousarray(y, dtype=np.int32); rng = _rng(self.seed)
+        self._h = _lib.ml_gbm_classifier_fit(_dp(X), _ip(y), X.shape[0], X.shape[1],
+                                             ctypes.byref(self.cfg), ctypes.byref(rng))
+        return self
+    def predict_proba(self, X):
+        X = _X(X); p = np.empty(X.shape[0])
+        _lib.ml_gbm_predict_proba(self._h, _dp(X), X.shape[0], _dp(p))
+        return np.column_stack([1-p, p])
+    def predict(self, X): return (self.predict_proba(X)[:, 1] >= 0.5).astype(int)
+    def score(self, X, y): return accuracy_score(y, self.predict(X))
+
+class GradientBoostingRegressor(_HandleModel):
+    _free = "ml_gbm_free"
+    def __init__(self, n_estimators=100, learning_rate=0.1, max_depth=3,
+                 min_samples_leaf=1, subsample=1.0, seed=2027):
+        self.cfg = _GbmConfig(n_estimators, learning_rate, max_depth,
+                              min_samples_leaf, subsample); self.seed = seed
+    def fit(self, X, y):
+        X = _X(X); y = np.ascontiguousarray(y, dtype=np.float64); rng = _rng(self.seed)
+        self._h = _lib.ml_gbm_regressor_fit(_dp(X), _dp(y), X.shape[0], X.shape[1],
+                                            ctypes.byref(self.cfg), ctypes.byref(rng))
+        return self
+    def predict(self, X):
+        X = _X(X); out = np.empty(X.shape[0])
+        _lib.ml_gbm_predict(self._h, _dp(X), X.shape[0], _dp(out)); return out
+    def score(self, X, y): return r2_score(y, self.predict(X))
+
+# ---------------- MLP (C helper) ----------------
+class MLPClassifier(_HandleModel):
+    _free = "ml_mlp_free"
+    def __init__(self, hidden_layer_sizes=(32,), lr=0.01, epochs=500, l2=0.0,
+                 seed=2027):
+        self.hidden = np.array(hidden_layer_sizes, dtype=np.int32)
+        self.lr, self.epochs, self.l2, self.seed = lr, epochs, l2, seed
+    def _cfg(self):
+        return _MlpConfig(_ip(self.hidden), len(self.hidden), self.lr,
+                          self.epochs, self.l2, self.seed)
+    def fit(self, X, y):
+        X = _X(X); y = np.ascontiguousarray(y, dtype=np.int32)
+        self._ncls = int(y.max())+1; cfg = self._cfg()
+        self._h = _lib.ml_mlp_classifier_fit(_dp(X), _ip(y), X.shape[0], X.shape[1],
+                                             self._ncls, ctypes.byref(cfg))
+        self.loss_ = _lib.ml_mlp_final_loss(self._h); return self
+    def predict_proba(self, X):
+        X = _X(X); out = np.empty((X.shape[0], self._ncls))
+        _lib.ml_mlp_predict_proba(self._h, _dp(X), X.shape[0], _dp(out)); return out
+    def predict(self, X): return self.predict_proba(X).argmax(1)
+    def score(self, X, y): return accuracy_score(y, self.predict(X))
+
+class MLPRegressor(_HandleModel):
+    _free = "ml_mlp_free"
+    def __init__(self, hidden_layer_sizes=(32,), lr=0.01, epochs=500, l2=0.0,
+                 seed=2027):
+        self.hidden = np.array(hidden_layer_sizes, dtype=np.int32)
+        self.lr, self.epochs, self.l2, self.seed = lr, epochs, l2, seed
+    def fit(self, X, y):
+        X = _X(X); y = np.ascontiguousarray(y, dtype=np.float64)
+        cfg = _MlpConfig(_ip(self.hidden), len(self.hidden), self.lr,
+                         self.epochs, self.l2, self.seed)
+        self._h = _lib.ml_mlp_regressor_fit(_dp(X), _dp(y), X.shape[0], X.shape[1],
+                                            ctypes.byref(cfg))
+        self.loss_ = _lib.ml_mlp_final_loss(self._h); return self
+    def predict(self, X):
+        X = _X(X); out = np.empty(X.shape[0])
+        _lib.ml_mlp_predict(self._h, _dp(X), X.shape[0], _dp(out)); return out
+    def score(self, X, y): return r2_score(y, self.predict(X))
+
+# ---------------- metrics ----------------
+def accuracy_score(y_true, y_pred):
+    a = np.ascontiguousarray(y_true, dtype=np.int32)
+    b = np.ascontiguousarray(y_pred, dtype=np.int32)
+    return _lib.ml_accuracy(_ip(a), _ip(b), len(a))
+def mean_squared_error(y_true, y_pred):
+    a = np.ascontiguousarray(y_true, dtype=np.float64)
+    b = np.ascontiguousarray(y_pred, dtype=np.float64)
+    return _lib.ml_mse(_dp(a), _dp(b), len(a))
+def r2_score(y_true, y_pred):
+    a = np.ascontiguousarray(y_true, dtype=np.float64)
+    b = np.ascontiguousarray(y_pred, dtype=np.float64)
+    return _lib.ml_r2(_dp(a), _dp(b), len(a))
+def confusion_matrix(y_true, y_pred, classes=None):
+    a = np.ascontiguousarray(y_true, dtype=np.int32)
+    b = np.ascontiguousarray(y_pred, dtype=np.int32)
+    c = classes or int(max(a.max(), b.max()))+1
+    out = np.empty((c, c), np.int32)
+    _lib.ml_confusion_matrix(_ip(a), _ip(b), len(a), c, _ip(out)); return out
+def precision_score(y_true, y_pred, pos_label=1):
+    a = np.ascontiguousarray(y_true, dtype=np.int32)
+    b = np.ascontiguousarray(y_pred, dtype=np.int32)
+    return _lib.ml_precision(_ip(a), _ip(b), len(a), pos_label)
+def recall_score(y_true, y_pred, pos_label=1):
+    a = np.ascontiguousarray(y_true, dtype=np.int32)
+    b = np.ascontiguousarray(y_pred, dtype=np.int32)
+    return _lib.ml_recall(_ip(a), _ip(b), len(a), pos_label)
+def f1_score(y_true, y_pred, pos_label=1):
+    a = np.ascontiguousarray(y_true, dtype=np.int32)
+    b = np.ascontiguousarray(y_pred, dtype=np.int32)
+    return _lib.ml_f1(_ip(a), _ip(b), len(a), pos_label)
+def roc_auc_score(y_true, y_score):
+    a = np.ascontiguousarray(y_true, dtype=np.int32)
+    s = np.ascontiguousarray(y_score, dtype=np.float64)
+    return _lib.ml_roc_auc(_ip(a), _dp(s), len(a))
+def log_loss(y_true, y_proba):
+    a = np.ascontiguousarray(y_true, dtype=np.int32)
+    p = np.ascontiguousarray(y_proba, dtype=np.float64)
+    if p.ndim == 2: p = np.ascontiguousarray(p[:, 1])
+    return _lib.ml_log_loss(_ip(a), _dp(p), len(a))
+
+# ---------------- cross-validation ----------------
+def kfold_indices(n, k=5, shuffle=True, seed=2027, y=None):
+    """Returns list of (train_idx, test_idx). y given -> stratified."""
+    fold = np.empty(n, np.int32); rng = _rng(seed)
+    if y is not None:
+        ya = np.ascontiguousarray(y, dtype=np.int32)
+        _lib.ml_stratified_kfold(_ip(ya), n, k, ctypes.byref(rng), _ip(fold))
+    else:
+        _lib.ml_kfold(n, k, 1 if shuffle else 0, ctypes.byref(rng), _ip(fold))
+    return [(np.where(fold != f)[0], np.where(fold == f)[0]) for f in range(k)]
+
+def cross_val_score(make_estimator, X, y, cv=5, seed=2027, stratified=False):
+    """make_estimator: callable returning a fresh estimator with fit/score."""
+    X, y = _X(X), np.asarray(y)
+    folds = kfold_indices(len(y), cv, seed=seed, y=y if stratified else None)
+    scores = []
+    for tr, te in folds:
+        est = make_estimator(); est.fit(X[tr], y[tr])
+        scores.append(est.score(X[te], y[te])); est.close() if hasattr(est, "close") else None
+    return np.array(scores)
+
+# restype fixes (ctypes defaults to int)
+for _f in ("ml_accuracy", "ml_mse", "ml_r2", "ml_precision", "ml_recall",
+           "ml_f1", "ml_roc_auc", "ml_log_loss", "ml_forest_oob_score",
+           "ml_mlp_final_loss"):
+    getattr(_lib, _f).restype = ctypes.c_double
+for _f in ("ml_tree_classifier_fit", "ml_tree_regressor_fit",
+           "ml_forest_classifier_fit", "ml_forest_regressor_fit",
+           "ml_gbm_classifier_fit", "ml_gbm_regressor_fit",
+           "ml_mlp_classifier_fit", "ml_mlp_regressor_fit"):
+    getattr(_lib, _f).restype = VP
+
+# argtypes for functions taking double scalars (ctypes needs these)
+_I, _D = ctypes.c_int, ctypes.c_double
+_lib.ml_linear_regression_fit.argtypes = [DP, DP, _I, _I, _D, DP, DP]
+_lib.ml_linear_predict.argtypes = [DP, _I, _I, DP, _D, DP]
+_lib.ml_logistic_regression_fit.argtypes = [DP, IP, _I, _I, _D, _I, _D, DP, DP]
+_lib.ml_logistic_predict_proba.argtypes = [DP, _I, _I, DP, _D, DP]
+_lib.ml_train_test_split.argtypes = [_I, _D, VP, IP, IP, IP, IP]
