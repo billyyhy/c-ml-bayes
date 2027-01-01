@@ -4,7 +4,9 @@ Covers the full public API in include/ts.h: ACF/PACF, AR(p)
 (Yule-Walker / OLS), ARMA(p,q) by conditional least squares,
 GARCH(1,1) Gaussian MLE, Kalman local-level / local-linear-trend
 (filter, RTS smoother, variance MLE, forecast), ADF unit-root test,
-forecast intervals and the circular moving block bootstrap.
+forecast intervals, the circular moving block bootstrap, and
+Gaussian / Student-t hidden Markov models (forward-backward,
+Viterbi, Baum-Welch EM).
 Requires numpy.  Models are plain dicts (the C structs are fixed-size,
 nothing to free); a fitted dict can be passed back to the forecast
 functions, and a hand-built dict works too, e.g.
@@ -30,6 +32,9 @@ Quick start:
     lo, hi = libts.forecast_interval(mean, var, 0.95)
     g = libts.garch_fit(returns)         # dict(omega, alpha, beta, ...)
     a = libts.adf(y)                     # dict(stat, crit, ...)
+    h = libts.hmm_fit(returns, 2)        # states sorted by variance
+    ll, filt, smooth = libts.hmm_loglik(returns, h, filtered=True,
+                                        smoothed=True)
 """
 import ctypes
 import os
@@ -113,6 +118,21 @@ class _AdfResult(ctypes.Structure):
                 ("trend_type", _i)]
 
 
+HMM_MAX_STATES = 8  # TS_HMM_MAX_STATES
+HMM_GAUSSIAN = 0
+HMM_STUDENT_T = 1
+
+
+class _HmmModel(ctypes.Structure):
+    _fields_ = [("k", _i), ("emission", _i), ("nu", _d),
+                ("pi", _d * HMM_MAX_STATES),
+                ("trans", _d * (HMM_MAX_STATES * HMM_MAX_STATES)),
+                ("mean", _d * HMM_MAX_STATES),
+                ("var", _d * HMM_MAX_STATES),
+                ("loglik", _d), ("nobs", _i), ("iterations", _i),
+                ("converged", _i)]
+
+
 # Every public function in ts.h, declared.  Do not call any _lib
 # function that is not in this table.
 _SIGNATURES = {
@@ -146,6 +166,13 @@ _SIGNATURES = {
                             _dp, _dp], _i),
     "ts_adf": ([_dp, _i, _i, _i, ctypes.POINTER(_AdfResult)], _i),
     "ts_forecast_interval": ([_dp, _dp, _i, _d, _dp, _dp], _i),
+    "ts_hmm_loglik": ([_dp, _i, ctypes.POINTER(_HmmModel),
+                       _dp, _dp], _d),
+    "ts_hmm_viterbi": ([_dp, _i, ctypes.POINTER(_HmmModel),
+                        ctypes.POINTER(_i), _dp], _i),
+    "ts_hmm_fit": ([_dp, _i, _i, _i, _d, _i, _d, _i, _u64,
+                    ctypes.POINTER(_HmmModel), _dp, _i,
+                    ctypes.POINTER(_i)], _i),
     "ts_block_bootstrap_mean": ([_dp, _i, _i, _i, _u64, _i,
                                  _dp, _dp, _dp, _dp, _d], _i),
 }
@@ -568,3 +595,118 @@ def block_bootstrap_mean(y, block_len, reps=2000, seed=1, n_threads=0,
         float(level)), "ts_block_bootstrap_mean")
     return {"reps": reps_out, "se": se.value, "ci_lo": lo.value,
             "ci_hi": hi.value, "mean": float(a.mean())}
+
+
+# ---------------- hidden Markov model ----------------
+def _hmm_dict(m, trace=None):
+    k = m.k
+    d = {"k": k,
+         "emission": "student_t" if m.emission == HMM_STUDENT_T
+                     else "gaussian",
+         "nu": m.nu, "pi": np.array(m.pi[:k]),
+         "trans": np.array(m.trans[:]).reshape(HMM_MAX_STATES,
+                                               HMM_MAX_STATES)[:k, :k],
+         "mean": np.array(m.mean[:k]), "var": np.array(m.var[:k]),
+         "loglik": m.loglik, "nobs": m.nobs,
+         "iterations": m.iterations, "converged": bool(m.converged)}
+    if trace is not None:
+        d["trace"] = trace
+    return d
+
+
+def _hmm_struct(model):
+    m = _HmmModel()
+    mean = np.asarray(model["mean"], dtype=np.float64).ravel()
+    var = np.asarray(model["var"], dtype=np.float64).ravel()
+    k = int(model.get("k", mean.size))
+    if not (1 <= k <= HMM_MAX_STATES) or mean.size < k or var.size < k:
+        raise ValueError("bad HMM model dict (k / mean / var)")
+    m.k = k
+    em = model.get("emission", "gaussian")
+    m.emission = HMM_STUDENT_T if em in ("student_t", "t", 1) \
+        else HMM_GAUSSIAN
+    m.nu = float(model.get("nu", 0.0))
+    pi = np.asarray(model.get("pi", np.full(k, 1.0 / k)),
+                    dtype=np.float64).ravel()
+    trans = np.asarray(model.get("trans", np.eye(k) * 0.9
+                                  + 0.1 / max(k - 1, 1) * (1 - np.eye(k))),
+                       dtype=np.float64)
+    if pi.size < k or trans.shape != (k, k):
+        raise ValueError("bad HMM pi/trans shapes")
+    for j in range(k):
+        m.pi[j] = pi[j]
+        m.mean[j] = mean[j]
+        m.var[j] = var[j]
+        for jj in range(k):
+            m.trans[j * HMM_MAX_STATES + jj] = trans[j, jj]
+    m.loglik = float(model.get("loglik", 0.0))
+    m.nobs = int(model.get("nobs", 0))
+    m.iterations = int(model.get("iterations", 0))
+    m.converged = int(model.get("converged", 0))
+    return m
+
+
+def hmm_fit(y, k=2, emission="gaussian", nu=4.0, max_iter=500,
+            tol=1e-9, n_restarts=8, seed=1):
+    """Baum-Welch EM fit of a k-state HMM.  emission: "gaussian" or
+    "student_t" (nu fixed, not estimated; var is then the t scale^2).
+    Restart 0 is a deterministic quantile start, the rest seeded
+    perturbations; best loglik wins, deterministic given seed.
+    States are sorted by emission variance ascending, so state k-1
+    is the high-volatility state (labels by variance, not mean --
+    align before comparing refits).  EM finds local optima;
+    multi-restart mitigates, does not eliminate.
+    Returns dict(k, emission, nu, pi, trans (k,k), mean, var,
+    loglik, nobs, iterations, converged, trace) where trace is the
+    winning run's loglik path (non-decreasing)."""
+    a = _arr(y)
+    em = HMM_STUDENT_T if emission in ("student_t", "t", 1) \
+        else HMM_GAUSSIAN
+    if emission not in ("gaussian", "student_t", "t", 0, 1):
+        raise ValueError(f"unknown emission {emission!r}")
+    m = _HmmModel()
+    trace = np.empty(int(max_iter) + 1)
+    tl = _i()
+    _check(_lib.ts_hmm_fit(_ptr(a), a.size, int(k), em, float(nu),
+                           int(max_iter), float(tol), int(n_restarts),
+                           int(seed) & (2**64 - 1), ctypes.byref(m),
+                           _ptr(trace), trace.size, ctypes.byref(tl)),
+           "ts_hmm_fit")
+    return _hmm_dict(m, trace=trace[:tl.value].copy())
+
+
+def hmm_loglik(y, model, filtered=False, smoothed=False):
+    """Log-likelihood at a model dict (from hmm_fit or hand-built).
+    Returns ll, or (ll, filtered), (ll, smoothed),
+    (ll, filtered, smoothed) per flags; probabilities are (n,k).
+    Filtered P(s_t|y_1..t) uses no future data; smoothed
+    P(s_t|y_1..n) does -- never trade on smoothed probabilities."""
+    a = _arr(y)
+    m = _hmm_struct(model)
+    filt = np.empty((a.size, m.k)) if filtered else None
+    smooth = np.empty((a.size, m.k)) if smoothed else None
+    ll = _lib.ts_hmm_loglik(_ptr(a), a.size, ctypes.byref(m),
+                            _ptr(filt) if filtered else None,
+                            _ptr(smooth) if smoothed else None)
+    if not np.isfinite(ll):
+        raise ValueError("ts_hmm_loglik failed (bad model or data)")
+    out = [ll]
+    if filtered:
+        out.append(filt)
+    if smoothed:
+        out.append(smooth)
+    return out[0] if len(out) == 1 else tuple(out)
+
+
+def hmm_viterbi(y, model):
+    """Most likely state path: (path int array, joint logprob).
+    Full-sample (smoothed) object, not a real-time signal."""
+    a = _arr(y)
+    m = _hmm_struct(model)
+    path = np.empty(a.size, dtype=np.int32)
+    lp = _d()
+    _check(_lib.ts_hmm_viterbi(
+        _ptr(a), a.size, ctypes.byref(m),
+        path.ctypes.data_as(ctypes.POINTER(_i)), ctypes.byref(lp)),
+        "ts_hmm_viterbi")
+    return path, lp.value

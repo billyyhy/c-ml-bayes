@@ -153,6 +153,39 @@ se_blk = ts.block_bootstrap_mean(y_ar, 20, reps=2000, seed=7, n_threads=1)["se"]
 print(f"  AR(1) phi=0.8 iid SE={se_iid:.4f} block(20) SE={se_blk:.4f} ratio={se_blk/se_iid:.2f}")
 check("block SE >> iid SE under autocorrelation", 1.8 < se_blk / se_iid < 4.5)
 
+
+# --- HMM ---
+rng_h = np.random.default_rng(42)
+n_h = 3000
+s_true = np.zeros(n_h, dtype=int); y_h = np.empty(n_h); st = 0
+for t in range(n_h):
+    u = rng_h.random()
+    if st == 0 and u > 0.95: st = 1
+    elif st == 1 and u > 0.90: st = 0
+    s_true[t] = st
+    y_h[t] = (3.0 if st else 0.0) + (1.0 if st else 0.5) * rng_h.standard_normal()
+h = ts.hmm_fit(y_h, 2, seed=7)
+print(f"  HMM mu={h['mean']} var={h['var']} A diag={np.diag(h['trans'])} ll={h['loglik']:.1f}")
+check("HMM means recovered", abs(h["mean"][0]) < 0.15 and abs(h["mean"][1] - 3) < 0.2)
+check("HMM states sorted by variance", h["var"][0] <= h["var"][1])
+check("HMM EM trace monotone", np.all(np.diff(h["trace"]) >= -1e-6))
+ll_h, filt_h, smooth_h = ts.hmm_loglik(y_h, h, filtered=True, smoothed=True)
+check("HMM loglik reproducible", abs(ll_h - h["loglik"]) < 1e-6)
+check("HMM prob rows sum to 1",
+      np.max(np.abs(filt_h.sum(1) - 1)) < 1e-12
+      and np.max(np.abs(smooth_h.sum(1) - 1)) < 1e-12)
+check("HMM smoothed accuracy >90%",
+      np.mean((smooth_h[:, 1] > 0.5) == (s_true == 1)) > 0.9)
+_, filt_pre = ts.hmm_loglik(y_h[:1000], h, filtered=True)
+check("HMM filtered no lookahead",
+      np.max(np.abs(filt_h[:1000] - filt_pre)) < 1e-12)
+path_h, lp_h = ts.hmm_viterbi(y_h, h)
+check("HMM Viterbi path accuracy >90%",
+      np.mean(path_h == s_true) > 0.9 and np.isfinite(lp_h))
+h_t = ts.hmm_fit(y_h, 2, emission="student_t", nu=4.0, seed=7)
+check("HMM student-t fit runs", np.isfinite(h_t["loglik"])
+      and abs(h_t["mean"][1] - 3) < 0.3)
+
 # --- error paths ---
 try:
     ts.ols(np.ones((3, 2)), [1.0, 2.0]); check("ols shape mismatch raises", False)

@@ -233,6 +233,65 @@ typedef struct {
 int ts_adf(const double *y, int n, int lags, int trend_type,
            ts_adf_result *out);
 
+/* ---------------- hidden Markov model ---------------- */
+#define TS_HMM_MAX_STATES 8
+enum { TS_HMM_GAUSSIAN = 0, TS_HMM_STUDENT_T = 1 };
+
+typedef struct {
+    int k;                       /* number of states, 1..8 */
+    int emission;                /* TS_HMM_GAUSSIAN / TS_HMM_STUDENT_T */
+    double nu;                   /* Student-t df (fixed, not estimated) */
+    double pi[TS_HMM_MAX_STATES];
+    /* trans[i*TS_HMM_MAX_STATES + j] = P(s_{t+1}=j | s_t=i) */
+    double trans[TS_HMM_MAX_STATES * TS_HMM_MAX_STATES];
+    double mean[TS_HMM_MAX_STATES];
+    double var[TS_HMM_MAX_STATES]; /* Gaussian variance / t scale^2 */
+    double loglik;               /* filled by ts_hmm_fit */
+    int nobs, iterations, converged;
+} ts_hmm_model;
+
+/* Log-likelihood by the log-space forward algorithm. filtered_out /
+ * smoothed_out (either may be NULL) get n x k row-major state
+ * probabilities: filtered P(s_t | y_1..t) uses no future data;
+ * smoothed P(s_t | y_1..n) does (do not use smoothed probabilities
+ * for trading/regime decisions -- that is lookahead). pi and the
+ * transition rows are renormalised internally, so unnormalised
+ * non-negative inputs are accepted. Returns NaN on bad input. */
+double ts_hmm_loglik(const double *y, int n, const ts_hmm_model *m,
+                     double *filtered_out, double *smoothed_out);
+
+/* Most likely state path (Viterbi, log space). path_out[n] gets
+ * state indices; *logprob_out (may be NULL) the joint log
+ * probability log P(y, path). Note the Viterbi path is a smoothed
+ * (full-sample) object, not a real-time signal. */
+int ts_hmm_viterbi(const double *y, int n, const ts_hmm_model *m,
+                   int *path_out, double *logprob_out);
+
+/* Baum-Welch EM fit (ECM for Student-t emissions; nu is fixed by
+ * the caller, not estimated). n_restarts starts: restart 0 is a
+ * deterministic quantile-group start, the rest are seeded
+ * perturbations; the highest final log-likelihood wins, so the
+ * result is deterministic given (seed, n_restarts). EM stops when
+ * the relative loglik change < tol or after max_iter M-steps.
+ * trace_out (may be NULL; trace_cap its capacity) receives the
+ * winning run's loglik trace: initial value, then after each
+ * M-step (non-decreasing up to floating-point noise);
+ * *trace_len_out (may be NULL) its full length.
+ * States in *out are sorted by emission variance ascending, so
+ * state k-1 is the high-volatility state -- regime labels by
+ * variance, which need not agree with labels by mean.
+ * Limitations: univariate, constant transition matrix, no
+ * exogenous/state-duration structure; EM finds local optima
+ * (multi-restart mitigates, does not eliminate); label switching
+ * across refits is real -- align states (here: by variance) before
+ * comparing parameters across windows; emission variance is
+ * floored at 1e-10 * sample variance to stop a state collapsing
+ * onto a single observation. */
+int ts_hmm_fit(const double *y, int n, int k, int emission, double nu,
+               int max_iter, double tol, int n_restarts, uint64_t seed,
+               ts_hmm_model *out,
+               double *trace_out, int trace_cap, int *trace_len_out);
+
 /* ---------------- forecast intervals ---------------- */
 /* Symmetric Gaussian interval at the given level (e.g. 0.95) from
  * forecast means/variances: lo_out[h], hi_out[h]. */

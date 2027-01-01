@@ -42,7 +42,7 @@ PICFLAGS = -fPIC
 IMPLIB =
 endif
 PYTHON ?= python3
-# OpenMP: parallel moving block bootstrap (src/bootstrap.c). Default
+# OpenMP: parallel moving block bootstrap (src/bootstrap.c src/hmm.c). Default
 # on; build with OPENMP=0 for a pure-libm build with no libgomp
 # dependency (results are identical, just single-threaded).
 # OMPFLAGS is kept separate from CFLAGS so CI can override CFLAGS
@@ -56,10 +56,10 @@ else
 OMPFLAGS =
 endif
 SRC = src/util.c src/acf.c src/arma.c src/garch.c src/kalman.c src/adf.c \
-      src/bootstrap.c
+      src/bootstrap.c src/hmm.c
 OBJ = $(SRC:.c=.o)
 
-all: libts.a libts.$(SHLIB_EXT) test_acf_arma$(EXEEXT) test_garch_kalman$(EXEEXT) test_adf_forecast$(EXEEXT) test_bootstrap$(EXEEXT)
+all: libts.a libts.$(SHLIB_EXT) test_acf_arma$(EXEEXT) test_garch_kalman$(EXEEXT) test_adf_forecast$(EXEEXT) test_bootstrap$(EXEEXT) test_hmm$(EXEEXT)
 
 libts.a: $(OBJ)
 	ar rcs $@ $^
@@ -82,8 +82,11 @@ test_adf_forecast$(EXEEXT): tests/test_adf_forecast.c libts.a
 test_bootstrap$(EXEEXT): tests/test_bootstrap.c libts.a
 	$(CC) $(CFLAGS) $(OMPFLAGS) $< libts.a $(LDLIBS) -o $@
 
-test: test_acf_arma$(EXEEXT) test_garch_kalman$(EXEEXT) test_adf_forecast$(EXEEXT) test_bootstrap$(EXEEXT) libts.$(SHLIB_EXT)
-	./test_acf_arma$(EXEEXT) && ./test_garch_kalman$(EXEEXT) && ./test_adf_forecast$(EXEEXT) && ./test_bootstrap$(EXEEXT) && $(PYTHON) tests/test_python.py
+test_hmm$(EXEEXT): tests/test_hmm.c libts.a
+	$(CC) $(CFLAGS) $(OMPFLAGS) $< libts.a $(LDLIBS) -o $@
+
+test: test_acf_arma$(EXEEXT) test_garch_kalman$(EXEEXT) test_adf_forecast$(EXEEXT) test_bootstrap$(EXEEXT) test_hmm$(EXEEXT) libts.$(SHLIB_EXT)
+	./test_acf_arma$(EXEEXT) && ./test_garch_kalman$(EXEEXT) && ./test_adf_forecast$(EXEEXT) && ./test_bootstrap$(EXEEXT) && ./test_hmm$(EXEEXT) && $(PYTHON) tests/test_python.py
 
 clean:
-	rm -f src/*.o *.dll.a libts.a libts.$(SHLIB_EXT) test_acf_arma$(EXEEXT) test_garch_kalman$(EXEEXT) test_adf_forecast$(EXEEXT) test_bootstrap$(EXEEXT)
+	rm -f src/*.o *.dll.a libts.a libts.$(SHLIB_EXT) test_acf_arma$(EXEEXT) test_garch_kalman$(EXEEXT) test_adf_forecast$(EXEEXT) test_bootstrap$(EXEEXT) test_hmm$(EXEEXT)

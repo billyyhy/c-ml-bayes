@@ -1,7 +1,8 @@
 # libts — univariate time series in pure C
 
 ACF/PACF, AR/ARMA estimation, GARCH(1,1), Kalman filter state-space
-models (local level / local linear trend), ADF unit-root test, and
+models (local level / local linear trend), ADF unit-root test,
+Gaussian / Student-t hidden Markov models, and
 forecasts with prediction intervals. Pure C, depends only on libm (plus optional OpenMP for the bootstrap; `OPENMP=0` removes it).
 Part of the `c-ml-bayes` portfolio; sibling libraries cover Bayesian
 inference (`libbayes`) and machine learning (`libml`).
@@ -22,6 +23,7 @@ make test   # C simulation suite + Python binding tests (fixed seeds)
 | Kalman | `ts_kalman_filter`, `ts_kalman_smooth`, `ts_kalman_fit`, `ts_kalman_forecast` | local level & local linear trend, RTS smoother, MLE of variances over log-parameters, diffuse-style init (κ=1e7) |
 | ADF | `ts_adf` | regression with none/constant/trend, AIC lag selection up to Schwert's rule, MacKinnon-style critical values (approximate, see below) |
 | Forecast | `ts_ar_forecast`, `ts_arma_forecast`, `ts_kalman_forecast`, `ts_forecast_interval` | psi-weight forecast-error variances; Gaussian intervals |
+| HMM | `ts_hmm_fit`, `ts_hmm_loglik`, `ts_hmm_viterbi` | Gaussian / Student-t (fixed nu) emissions, log-space forward-backward (filtered + smoothed), Viterbi, Baum-Welch EM multi-restart, states sorted by variance |
 | Bootstrap | `ts_block_bootstrap_mean` | circular moving block bootstrap for the mean (block_len=1 = iid), percentile CI, OpenMP-parallel replications |
 | Utilities | `ts_rng_*`, `ts_norm_quantile`, `ts_ols` | splitmix64 + Box–Muller simulation RNG; inverse-normal (Acklam guess + Halley refinement, |err| < 1e-11); small OLS |
 
@@ -82,7 +84,7 @@ Compile with `gcc -O3 -Iinclude example.c libts.a -lm`.
 `python/libts.py` is a ctypes binding covering the full public API
 (ACF/PACF, AR Yule-Walker/OLS, ARMA CSS, GARCH fit/loglik/forecast,
 Kalman filter/smoother/fit/forecast, ADF, forecast intervals, block
-bootstrap, OLS, simulation RNG). Requires NumPy; inputs/outputs are
+bootstrap, HMM fit/loglik/Viterbi, OLS, simulation RNG). Requires NumPy; inputs/outputs are
 NumPy arrays and fitted models are plain dicts that can be passed
 back to the forecast functions (hand-built dicts work too). Build the
 shared library first (`make`), then:
@@ -103,6 +105,9 @@ ll, sigma2 = libts.garch_loglik(returns, g["mean"], g["omega"],
 a = libts.adf(y)                               # dict(stat, crit=[1%,5%,10%], ...)
 km = libts.kalman_fit(y, trend=False)          # local level; trend=True for LLT
 sm = libts.kalman_smooth(y, km)                # dict(a_smooth, p_smooth)
+h = libts.hmm_fit(returns, 2)          # dict(pi, trans, mean, var, trace, ...)
+ll, filt, smooth = libts.hmm_loglik(returns, h, filtered=True, smoothed=True)
+path, lp = libts.hmm_viterbi(returns, h)
 b = libts.block_bootstrap_mean(y, block_len=20, reps=2000, seed=1)
 # b: dict(reps, se, ci_lo, ci_hi, mean); bitwise thread-count invariant
 ```
@@ -163,7 +168,17 @@ large, so this is a magnitude check, not a 4-core scaling claim.
 - **No seasonal ARIMA, no multivariate models** (no VAR/VECM, no
   cointegration), no exogenous regressors (no ARIMAX), no missing-data
   handling in the Kalman filter, no structural breaks.
-- **Gaussian innovations everywhere a likelihood is used.** GARCH is
+- **HMM**: univariate, constant transition matrix, 1-8 states.
+  Student-t df nu is fixed by the caller (not estimated); emission
+  variance is floored at 1e-10 x sample variance against state
+  collapse. EM is a local optimiser (multi-restart mitigates).
+  States are sorted by emission variance after fitting, so labels
+  are by volatility, not mean; label switching across refit windows
+  is still possible in principle -- align before comparing.
+  Filtered probabilities are the real-time object; smoothed /
+  Viterbi use the full sample and must not drive decisions dated
+  inside the sample (lookahead).
+- **Gaussian innovations in ARMA/GARCH/Kalman likelihoods.** GARCH is
   therefore Gaussian QMLE: point estimates are consistent under mild
   conditions, but standard errors (not provided) would need the robust
   sandwich form; fat-tailed innovations are not modelled (no
@@ -232,6 +247,15 @@ Simulation-based, all numbers from the test run, not asymptotics:
   stationary AR(1) φ=0.7 rejected (correctly) 200/200; random walk
   rejected 15/200 = 7.5% at nominal 5% — slight over-rejection,
   consistent with approximate critical values + lag selection.
+- **HMM recovery** (n=3000, 2 states mu=0/3, sd=0.5/1, A diag
+  0.95/0.90): mu=(-0.006, 2.933), var=(0.246, 0.977),
+  A diag=(0.947, 0.901), fitted loglik -3576.2 vs -3579.4 at the
+  truth; EM trace monotone; smoothed state accuracy 99.4%;
+  filtered probabilities on a truncated series match the full-run
+  prefix exactly (no lookahead); Viterbi path/logprob match brute
+  force enumeration at n=12. With 2% gross outliers, Student-t
+  (nu=4) scale^2=(0.185, 0.820) vs Gaussian var=(0.239, 4.881) --
+  the t emission resists the variance inflation.
 - **95% forecast-interval coverage**: AR(1) estimated, h=1: 0.951,
   h=5: 0.949 (2000 reps); Kalman local level h=3: 0.949 with true
   parameters (2000 reps), 0.943 with estimated parameters (300 reps).
@@ -252,10 +276,12 @@ src/garch.c                   GARCH(1,1) MLE + variance forecast
 src/kalman.c                  filter / RTS smoother / MLE / forecast
 src/adf.c                     ADF test
 src/bootstrap.c               moving block bootstrap (OpenMP)
+src/hmm.c                     HMM forward-backward / Viterbi / Baum-Welch
 tests/test_acf_arma.c
 tests/test_garch_kalman.c
 tests/test_adf_forecast.c
 tests/test_bootstrap.c
+tests/test_hmm.c
 python/libts.py               ctypes binding (NumPy in/out)
 tests/test_python.py
 ```

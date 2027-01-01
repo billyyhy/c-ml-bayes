@@ -21,7 +21,8 @@ set(LIBTS_SOURCES
   src/garch.c
   src/kalman.c
   src/adf.c
-  src/bootstrap.c)
+  src/bootstrap.c
+  src/hmm.c)
 
 # Object library so static and shared share one compile (with PIC,
 # like the Makefile objects).
@@ -85,6 +86,10 @@ if(CML_BUILD_TESTS)
   target_link_libraries(libts_test_bootstrap PRIVATE ts)
   set_target_properties(libts_test_bootstrap PROPERTIES OUTPUT_NAME test_bootstrap)
   add_test(NAME libts_test_bootstrap COMMAND libts_test_bootstrap)
+  add_executable(libts_test_hmm tests/test_hmm.c)
+  target_link_libraries(libts_test_hmm PRIVATE ts)
+  set_target_properties(libts_test_hmm PROPERTIES OUTPUT_NAME test_hmm)
+  add_test(NAME libts_test_hmm COMMAND libts_test_hmm)
   # Python binding test (needs NumPy; skipped if no interpreter).
   # The binding searches ../, ../build and ../../build/libts for the
   # shared library, so both standalone and top-level builds work.
