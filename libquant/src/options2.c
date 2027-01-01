@@ -283,7 +283,7 @@ double quant_asian_arithmetic_mc_mt(double S, double K, double T, double r,
   double sum = 0.0, sumsq = 0.0;
   double *partial = (double *)malloc(2 * (size_t)n_blocks * sizeof(double));
   if (partial) {
-#pragma omp parallel for schedule(static) num_threads(nt) if(nt > 1 && n_blocks > 1)
+#pragma omp parallel for schedule(dynamic,1) num_threads(nt) if(nt > 1 && n_blocks > 1)
     for (int blk = 0; blk < n_blocks; blk++) {
       int lo = blk * MC_BLOCK_PAIRS;
       int hi = lo + MC_BLOCK_PAIRS < n_pairs ? lo + MC_BLOCK_PAIRS : n_pairs;
@@ -654,7 +654,7 @@ double quant_heston_call_mc_mt(double S, double K, double T, double r,
   double sum = 0.0, sumsq = 0.0;
   double *partial = (double *)malloc(2 * (size_t)n_blocks * sizeof(double));
   if (partial) {
-#pragma omp parallel for schedule(static) num_threads(nt) if(nt > 1 && n_blocks > 1)
+#pragma omp parallel for schedule(dynamic,1) num_threads(nt) if(nt > 1 && n_blocks > 1)
     for (int blk = 0; blk < n_blocks; blk++) {
       int lo = blk * MC_BLOCK_PAIRS;
       int hi = lo + MC_BLOCK_PAIRS < n_pairs ? lo + MC_BLOCK_PAIRS : n_pairs;

@@ -98,7 +98,11 @@ cores, `1` = sequential; Makefile `OPENMP=1` by default,
 needs `make clean`). Replication r uses its own RNG seeded by a
 splitmix64-style derivation from `(seed, r)` and writes only
 `reps_out[r]`; SE/CI are merged sequentially in replication order,
-so results are **bitwise identical for any thread count**. On
+so results are **bitwise identical for any thread count**.
+Scheduling is `dynamic,16` over replications, so fast P-cores
+take more reps than slow E-cores on hybrid CPUs; per-rep seeds
+keep results bitwise thread-count invariant. The schedule is
+explicit, so `OMP_SCHEDULE` does not override it. On
 quota-limited containers set `OMP_WAIT_POLICY=PASSIVE` — the
 default spin-wait can make multithreading slower than one thread.
 

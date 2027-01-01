@@ -300,7 +300,7 @@ static MlForest *forest_fit(const double *X, const double *y, const int *yc,
         int *oob_correct = calloc(n, sizeof(int));
         int *oob_counted = calloc(n, sizeof(int));
 #ifdef _OPENMP
-#pragma omp parallel for schedule(static) num_threads(f->n_threads) if(n >= 512)
+#pragma omp parallel for schedule(dynamic,64) num_threads(f->n_threads) if(n >= 512)
 #endif
         for (int i = 0; i < n; i++){
             double *votes = calloc(classes, sizeof(double));
@@ -344,7 +344,7 @@ MlForest *ml_forest_regressor_fit(const double *X, const double *y, int n, int d
  * independent. Parallel only for large n to avoid team overhead. */
 void ml_forest_predict(const MlForest *f, const double *X, int n, double *out){
 #ifdef _OPENMP
-#pragma omp parallel for schedule(static) num_threads(f->n_threads) if(n >= 512)
+#pragma omp parallel for schedule(dynamic,64) num_threads(f->n_threads) if(n >= 512)
 #endif
     for (int i = 0; i < n; i++){
         double acc = 0;
@@ -355,7 +355,7 @@ void ml_forest_predict(const MlForest *f, const double *X, int n, double *out){
 }
 void ml_forest_predict_proba(const MlForest *f, const double *X, int n, double *proba){
 #ifdef _OPENMP
-#pragma omp parallel for schedule(static) num_threads(f->n_threads) if(n >= 512)
+#pragma omp parallel for schedule(dynamic,64) num_threads(f->n_threads) if(n >= 512)
 #endif
     for (int i = 0; i < n; i++){
         double *row = proba + (size_t)i*f->classes;

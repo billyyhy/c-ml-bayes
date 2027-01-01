@@ -44,7 +44,11 @@
    same position within its block -- vector body vs epilogue, and
    alignment peel (block starts share the base alignment) -- whatever
    the thread count, so results are bitwise thread-count invariant
-   and match the pre-OpenMP single loop for aligned arrays. */
+   and match the pre-OpenMP single loop for aligned arrays.
+   Scheduling is dynamic,1 over blocks: which thread runs a block
+   cannot change any element's value, and dynamic dispatch lets
+   fast (P) cores take more blocks than slow (E) cores on hybrid
+   CPUs instead of stranding work on the slowest static share. */
 #define BS_BLOCK 1024
 #define BS_NBLOCKS(n) (((n)+BS_BLOCK-1)/BS_BLOCK)
 static int resolve_threads(int n_threads,int n){
@@ -69,7 +73,7 @@ static double nan_bits(void){
   return x;
 }
 static void fill(double *out,int n,double v,int nt){
-#pragma omp parallel for schedule(static) num_threads(nt) if(nt>1)
+#pragma omp parallel for schedule(dynamic,8192) num_threads(nt) if(nt>1)
   for(int i=0;i<n;i++) out[i]=v;
   (void)nt;
 }
@@ -83,7 +87,7 @@ void quant_bs_batch_strikes_mt(const double *K,int n,double S,double T,
   if(!finite_bits(S)||!finite_bits(T)||!finite_bits(r)||
      !finite_bits(q)||!finite_bits(sigma)){ fill(out,n,nan_bits(),nt); return; }
   if(T<=0){ /* undiscounted intrinsic, as scalar */
-#pragma omp parallel for schedule(static) num_threads(nt) if(nt>1)
+#pragma omp parallel for schedule(dynamic,1) num_threads(nt) if(nt>1)
     for(int blk=0;blk<BS_NBLOCKS(n);blk++){
       int lo=blk*BS_BLOCK, hi=lo+BS_BLOCK<n?lo+BS_BLOCK:n;
       for(int i=lo;i<hi;i++) out[i]=fmax(phi*(S-K[i]),0.0);
@@ -94,7 +98,7 @@ void quant_bs_batch_strikes_mt(const double *K,int n,double S,double T,
   if(sigma<=0||S<=0){
     if(S<=0&&sigma>0){ fill(out,n,nan_bits(),nt); return; } /* log(S/K) undef */
     /* discounted intrinsic: the sigma->0+ limit (see quant.h) */
-#pragma omp parallel for schedule(static) num_threads(nt) if(nt>1)
+#pragma omp parallel for schedule(dynamic,1) num_threads(nt) if(nt>1)
     for(int blk=0;blk<BS_NBLOCKS(n);blk++){
       int lo=blk*BS_BLOCK, hi=lo+BS_BLOCK<n?lo+BS_BLOCK:n;
       for(int i=lo;i<hi;i++) out[i]=fmax(phi*(discS-K[i]*discR),0.0);
@@ -113,7 +117,7 @@ void quant_bs_batch_strikes_mt(const double *K,int n,double S,double T,
   double *restrict outr=out;
   /* Fixed blocks (see BS_BLOCK): bitwise identical for any thread
      count, each element independent. */
-#pragma omp parallel for schedule(static) num_threads(nt) if(nt>1)
+#pragma omp parallel for schedule(dynamic,1) num_threads(nt) if(nt>1)
   for(int blk=0;blk<BS_NBLOCKS(n);blk++){
     int lo=blk*BS_BLOCK, hi=lo+BS_BLOCK<n?lo+BS_BLOCK:n;
     for(int i=lo;i<hi;i++){
@@ -149,7 +153,7 @@ void quant_bs_batch_arrays_mt(const double *S,const double *K,const double *T,
      discounted-intrinsic values are selected over it.  Inputs are
      assumed finite with S,K>0 (K=0 gives the correct limit); NaN/Inf
      elements have unspecified results under -ffinite-math-only. */
-#pragma omp parallel for schedule(static) num_threads(nt) if(nt>1)
+#pragma omp parallel for schedule(dynamic,1) num_threads(nt) if(nt>1)
   for(int blk=0;blk<BS_NBLOCKS(n);blk++){
    int lo=blk*BS_BLOCK, hi=lo+BS_BLOCK<n?lo+BS_BLOCK:n;
    for(int i=lo;i<hi;i++){

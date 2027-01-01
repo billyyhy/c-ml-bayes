@@ -174,6 +174,15 @@ same seed no longer reproduces the pre-multithreading single-stream
 result bit-for-bit -- the estimator and its statistical properties
 are unchanged, but the particular draws differ.
 
+Scheduling is dynamic throughout (block/parameter units one by
+one, element fills in large chunks), so on hybrid P/E CPUs
+(e.g. 8P+16E, 24 threads) fast cores take more blocks than slow
+ones instead of stranding work on the slowest static share;
+fixed blocks + per-block seeds keep results bitwise identical
+regardless of assignment. Schedules are explicit in code, so
+`OMP_SCHEDULE` does not override them — use `n_threads` /
+`OMP_NUM_THREADS` to control thread count.
+
 Tip: for sporadic calls set `OMP_WAIT_POLICY=PASSIVE` so idle
 OpenMP threads sleep instead of spin-waiting on your cores between
 calls (the default spin can steal CPU from the calling process,

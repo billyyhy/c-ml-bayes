@@ -181,7 +181,7 @@ int bayes_hmc_sample(BayesLogPost logpost, void *ctx,
      * logpost/ctx may not be thread-safe. Without OpenMP the pragma
      * is ignored and results are identical, just sequential. */
     int nt = bayes_threads_optin(cfg->n_threads, cfg->chains);
-#pragma omp parallel for schedule(static) num_threads(nt)
+#pragma omp parallel for schedule(dynamic,1) num_threads(nt)
     for (int c = 0; c < cfg->chains; c++)
         hmc_run_chain(c, logpost, ctx, cfg, init, out);
     return 0;

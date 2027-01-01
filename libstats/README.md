@@ -119,7 +119,11 @@ needs `make clean`). libstats has no public RNG, so the bootstrap
 carries an internal splitmix64 generator; replication r uses a
 stream derived from `(seed, r)` and writes only its own replicate
 row, and SEs/CIs merge sequentially in replication order — all
-outputs are **bitwise identical for any thread count**. On
+outputs are **bitwise identical for any thread count**.
+Scheduling is `dynamic,1` over replications, so fast P-cores
+take more reps than slow E-cores on hybrid CPUs; per-rep seeds
+keep results bitwise thread-count invariant. The schedule is
+explicit, so `OMP_SCHEDULE` does not override it. On
 quota-limited containers set `OMP_WAIT_POLICY=PASSIVE` — the
 default spin-wait can make multithreading slower than one thread.
 

@@ -24,7 +24,7 @@ int bayes_sbc_run_mt(int dim,int reps,int S,int bins,unsigned long long seed,
     int *rep_rc=calloc(reps,sizeof(int));
     if(!rep_counts||!rep_rc){ free(rep_counts); free(rep_rc); return -1; }
     int nt=bayes_threads_default_parallel(n_threads,reps);
-#pragma omp parallel for schedule(static) num_threads(nt)
+#pragma omp parallel for schedule(dynamic,1) num_threads(nt)
     for(int rep=0;rep<reps;rep++){
         BayesRng rng; bayes_rng_seed(&rng,bayes_seed_derive(seed,(unsigned long long)rep));
         double *theta=malloc(dim*sizeof(double));

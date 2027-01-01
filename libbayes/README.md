@@ -184,6 +184,12 @@ positional init 零填=0；threads 數 cap 喺 chains／reps 數）：
 - 加速上限係 chains 數（4 chains 最多 4 線程有用）；chain 之間
   warmup／treedepth 唔平衡會令尾段有 thread 閒置。SBC reps 多而
   均勻，擴展通常好過 chains。
+- **P/E 混合核**：chains／SBC reps 用 `schedule(dynamic,1)` 派工，
+  快嘅 P-core 做多啲、慢嘅 E-core 做少啲（例如 8P+16E 嘅
+  Ultra 7 270K Plus 開 24 線程，吞吐唔會係單 P-core 嘅 24 倍，
+  但唔會俾最慢嘅靜態份額拖住尾段）。Seed 分流保證派工次序
+  唔影響結果。Schedule 寫死喺 code，`OMP_SCHEDULE` 唔會覆蓋；
+  控制線程數用 `n_threads`／`OMP_NUM_THREADS`。
 - **容器提示**：`OMP_WAIT_POLICY=PASSIVE`。libgomp 預設 spin-wait，
   喺 CPU quota 容器入面 spin 嘅 thread 會食 quota、拖慢做嘢嘅
   thread，可以慢過單線程（libml 已有呢個教訓）。Benchmark 一律

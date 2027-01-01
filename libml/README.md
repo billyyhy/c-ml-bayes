@@ -308,6 +308,15 @@ all-reduce + 容錯嘅工程量同收益唔成比例，仲會引入結果唔可�
   `make clean`）。Quota 受限容器記得
   `OMP_WAIT_POLICY=PASSIVE`，預設 spin-wait 可以慢過單線程
   （見 Phase F benchmark 警告）。
+- **P/E 混合核**：全部並行 loop 用 dynamic scheduling——樹／
+  fold／feature 逐個派（`dynamic,1`），row loop 以 chunk 派
+  （predict/OOB/raw-scores `dynamic,64`，平價 row 更新
+  `dynamic,256`），快嘅 P-core 做多啲、慢嘅 E-core 做少啲
+  （例如 8P+16E 開 24 線程）。GBM histogram 係固定 8 個
+  row-block＋順序 reduction，dynamic 派 block 唔改變浮點和
+  順序，bitwise 保持；但該 loop 最多 8 路並行，係已知上限。
+  Schedule 寫死喺 code，`OMP_SCHEDULE` 唔會覆蓋；控制線程數
+  用 `n_threads`／`OMP_NUM_THREADS`。
 - Benchmark（dev VM 4 cores，`OMP_WAIT_POLICY=PASSIVE`，中位數）：
   RF classifier n=20000、d=20、200 trees（unlimited depth、
   min_samples_leaf=2）1 thread 70.2s -> 4 threads 49.5s（1.42x，

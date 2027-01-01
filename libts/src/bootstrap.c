@@ -70,7 +70,7 @@ int ts_block_bootstrap_mean(const double *y, int n, int block_len,
 
     int nt = resolve_threads(n_threads, reps);
 #ifdef _OPENMP
-#pragma omp parallel for schedule(static) num_threads(nt)
+#pragma omp parallel for schedule(dynamic,16) num_threads(nt)
 #endif
     for (int r = 0; r < reps; r++) {
         ts_rng rng;

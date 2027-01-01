@@ -620,11 +620,14 @@ static void build_hist(const BuildCtx *ctx, const int *idx, int cnt,
     /* Fixed row-block decomposition (independent of thread count):
      * each block histogram is built in parallel, then reduced in
      * block order, so floating-point sums - and therefore splits -
-     * are identical for any n_threads. Row blocks keep the binned
+     * are identical for any n_threads (dynamic,1 dispatch over the
+     * fixed blocks is safe for the same reason, and balances P/E
+     * hybrid cores; HIST_BLOCKS=8 caps this loop at 8-way parallel).
+     * Row blocks keep the binned
      * matrix access sequential per thread, unlike feature-parallel
      * scans which stride through it. */
     int par = ctx->cfg->n_threads > 1;
-#pragma omp parallel for schedule(static) num_threads(ctx->cfg->n_threads) if(par)
+#pragma omp parallel for schedule(dynamic,1) num_threads(ctx->cfg->n_threads) if(par)
     for (int b = 0; b < HIST_BLOCKS; b++) {
         int lo = (int)((long long)b * cnt / HIST_BLOCKS);
         int hi = (int)((long long)(b + 1) * cnt / HIST_BLOCKS);
@@ -662,7 +665,7 @@ static void hist_subtract(const BuildCtx *ctx, const Hist *parent,
                           const Hist *smaller, Hist *out) {
     int d = ctx->d;
     int par = ctx->cfg->n_threads > 1 && d >= 64;
-#pragma omp parallel for schedule(static) num_threads(ctx->cfg->n_threads) if(par)
+#pragma omp parallel for schedule(dynamic,4) num_threads(ctx->cfg->n_threads) if(par)
     for (int j = 0; j < d; j++) {
         size_t base = (size_t)j * MAX_BINS_CAP;
         for (int b = 0; b < MAX_BINS_CAP; b++) {
@@ -689,7 +692,7 @@ static void find_best(const BuildCtx *ctx, LeafWork *leaf) {
     Split *per_feat = calloc((size_t)d, sizeof(Split));
     if (!per_feat) { ((BuildCtx *)ctx)->oom = 1; return; }
     int par = ctx->cfg->n_threads > 1 && d >= 64;
-#pragma omp parallel for schedule(static) num_threads(ctx->cfg->n_threads) if(par)
+#pragma omp parallel for schedule(dynamic,1) num_threads(ctx->cfg->n_threads) if(par)
     for (int j = 0; j < d; j++) {
         Split *best = &per_feat[j];
         best->feature = -1; best->gain = MIN_GAIN;
@@ -1180,7 +1183,7 @@ static void raw_scores(const MlHistGbm *m, const double *X, int n,
     {
         double *enc = malloc((size_t)m->d_orig * sizeof(double));
         double *row = malloc((size_t)m->d * sizeof(double));
-#pragma omp for schedule(static)
+#pragma omp for schedule(dynamic,64)
         for (int i = 0; i < n; i++) {
             encode_row(m, &X[(size_t)i * m->d_orig], enc);
             if (m->efb) ml_efb_transform(m->efb, enc, 1, row);
@@ -1512,7 +1515,7 @@ static MlHistGbm *fit_core(const double *X, const double *y_reg,
                 Fv[(size_t)i * K + k] = is_clf ? m->init_logits[k] : m->init;
     {
         int par = cfg.n_threads > 1 && (long long)n * d > 200000;
-#pragma omp parallel for schedule(static) num_threads(cfg.n_threads) if(par)
+#pragma omp parallel for schedule(dynamic,64) num_threads(cfg.n_threads) if(par)
         for (int i = 0; i < n; i++)
             for (int j = 0; j < d; j++)
                 bins[(size_t)i * d + j] = (unsigned short)bin_of(
@@ -1563,7 +1566,7 @@ static MlHistGbm *fit_core(const double *X, const double *y_reg,
                 int t = dropped[di], k = t % K;
                 double w = cfg.learning_rate * m->tree_weights[t];
                 int par = cfg.n_threads > 1 && n > 4096;
-#pragma omp parallel for schedule(static) num_threads(cfg.n_threads) if(par)
+#pragma omp parallel for schedule(dynamic,64) num_threads(cfg.n_threads) if(par)
                 for (int i = 0; i < n; i++)
                     drop_contrib[(size_t)i * K + k] +=
                         w * tree_predict_row(&m->trees[t],
@@ -1601,7 +1604,7 @@ static MlHistGbm *fit_core(const double *X, const double *y_reg,
                 goto oom;
             }
             int par = cfg.n_threads > 1 && n > 4096;
-#pragma omp parallel for schedule(static) num_threads(cfg.n_threads) if(par)
+#pragma omp parallel for schedule(dynamic,256) num_threads(cfg.n_threads) if(par)
             for (int i = 0; i < n; i++) {
                 double mx = Feff[(size_t)i * K];
                 for (int k = 1; k < K; k++)
@@ -1623,7 +1626,7 @@ static MlHistGbm *fit_core(const double *X, const double *y_reg,
                 memcpy(h, &hall[(size_t)k * n], (size_t)n * sizeof(double));
             } else {
                 int par = cfg.n_threads > 1 && n > 4096;
-#pragma omp parallel for schedule(static) num_threads(cfg.n_threads) if(par)
+#pragma omp parallel for schedule(dynamic,256) num_threads(cfg.n_threads) if(par)
                 for (int i = 0; i < n; i++) { g[i] = Feff[i] - y_reg[i]; h[i] = 1.0; }
             }
             draw_feature_mask(feat_tree, d, cfg.colsample_bytree, rng, scratch);
@@ -1672,7 +1675,7 @@ static MlHistGbm *fit_core(const double *X, const double *y_reg,
             {
                 int par = cfg.n_threads > 1 && n > 4096;
                 double keep = kd > 0 ? (double)kd / (kd + 1) : 1.0;
-#pragma omp parallel for schedule(static) num_threads(cfg.n_threads) if(par)
+#pragma omp parallel for schedule(dynamic,256) num_threads(cfg.n_threads) if(par)
                 for (int i = 0; i < n; i++) {
                     double base = kd > 0
                         ? Feff[(size_t)i * K + k] +

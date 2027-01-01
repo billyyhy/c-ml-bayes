@@ -292,11 +292,14 @@ int bayes_nuts_sample_ctxs(BayesLogPost logpost, void *ctx, void *const *ctxs,
 
     /* cfg->n_threads is already resolved by the caller (see
      * bayes_internal.h); clamp defensively. Without OpenMP the pragma
-     * is ignored and chains run sequentially with identical results. */
+     * is ignored and chains run sequentially with identical results.
+     * dynamic,1: chains have variable cost (tree depth differs) and
+     * hybrid P/E cores differ in speed; per-chain seeds make the
+     * assignment irrelevant to results. */
     int nt = cfg->n_threads;
     if (nt < 1) nt = 1;
     if (nt > cfg->chains) nt = cfg->chains;
-#pragma omp parallel for schedule(static) num_threads(nt)
+#pragma omp parallel for schedule(dynamic,1) num_threads(nt)
     for (int c = 0; c < cfg->chains; c++)
         nuts_run_chain(c, logpost, ctxs ? ctxs[c] : ctx, cfg, init,
                        init_buf, term_buf, out);
