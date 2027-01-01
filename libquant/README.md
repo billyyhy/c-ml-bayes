@@ -49,10 +49,42 @@ models, not a production trading system; no broker connection.
   strategy callback at rebalance closes, execution at next bar open,
   costs/slippage, cash accounting, turnover (gross convention),
   optional weight/position history.
+- **Multi-asset backtest v2** (`src/backtest_multi2.c`,
+  `quant_backtest_multi2`): corporate actions on raw prices (split
+  position adjustment, dividend cash at ex-date open — shorts pay,
+  delisting liquidation at the delist bar's open with the asset frozen
+  thereafter), short borrow cost (per-asset annual rate, daily accrual),
+  margin interest on negative cash and cash interest, constraints
+  (per-asset weight clip, gross/net caps, daily-enforced leverage cap
+  with simplified proportional forced liquidation, per-execution
+  turnover cap, drawdown stop with permanent halt, vol targeting with
+  unscaled-return vol estimate), execution model (partial fills via
+  volume participation cap with remainder carry, per-asset bid-ask
+  spread half-cost, extra execution delay bars). Cost breakdown:
+  commissions / spread / slippage / dividends / borrow / margin / cash
+  interest reported separately; gross/net exposure history always
+  recorded. Accounting identity cash + positions = equity holds every
+  bar including accruals.
+- **Sweep / walk-forward / deflated Sharpe** (same file):
+  `quant_param_sweep` over parameterised strategy contexts;
+  `quant_walk_forward` selects the best train-Sharpe parameter per fold
+  (train window only), evaluates on the following test window and
+  stitches out-of-sample equity, reporting train/test Sharpe gap;
+  `quant_deflated_sharpe` is the simplified Bailey & Lopez de Prado
+  DSR probability adjusting for trial count, skew and kurtosis.
+- **Tearsheet** (`src/tearsheet.c`, optional module): SVG report via
+  sibling libplot — equity, drawdown, rolling Sharpe, monthly-return
+  diverging heatmap (pseudo-month chunks), gross/net exposure, log
+  equity, journal panel headers. Kept out of the core library so
+  libquant stays libm-only; the Makefile builds
+  `libquant_tearsheet.so` only when `../libplot` is present.
 - **Python binding** (`python/quant.py`): ctypes, numpy in/out;
   options, metrics, covariance/mean-variance/risk parity,
-  single- and multi-asset backtest with Python strategy callbacks
-  (history is truncated at bar i, so lookahead is impossible).
+  single- and multi-asset backtest (v1 and v2, incl. corporate
+  actions/constraints/execution kwargs) with Python strategy callbacks
+  (history is truncated at bar i, so lookahead is impossible),
+  `param_sweep`, `walk_forward`, `deflated_sharpe`, and `tearsheet`
+  (loads the optional tearsheet .so).
 
 ## Usage
 
@@ -85,18 +117,37 @@ recovering flat vol from a Black-Scholes grid, Almgren-Chriss
 trajectory/cost/variance vs numerical integration (<1e-6),
 Avellaneda-Stoikov vs closed form, Kelly vs analytic, VaR/ES vs
 known normal values to 1e-9, multi-asset accounting identity every
-bar. All seeds reported; Monte Carlo stderr excludes discretisation
+bar. v2: dividend/split/delist hand calculations (equity continuous
+across a 2:1 split, shorts pay dividends), borrow/margin daily accrual
+exact (margin compounds), constraint caps exact, forced liquidation
+to the leverage cap, drawdown stop, partial-fill carry (10 shares/bar
+at 10% participation), half-spread execution price, vol targeting
+realising 8.00% against an 8% target on alternating +/-1% bars,
+walk-forward future-mutation invariance (first fold bitwise unchanged
+when later bars are replaced), DSR decreasing in trial count,
+tearsheet SVG structure (panels/heatmap/labels). ASan/UBSan clean. All seeds reported; Monte Carlo stderr excludes discretisation
 bias, which is documented per function.
 
 ## Limitations (honest)
 
 - Backtest is bar-based (no tick/intraday queue simulation),
-  fractional shares allowed; multi-asset weights may lever/short
-  with no margin or borrow model.
-- No corporate actions (splits/dividends must be adjusted in input
-  data), no margin interest, no short borrow cost or locate
-  constraints, no partial fills or market impact beyond flat
-  slippage bps.
+  fractional shares allowed. v1 multi-asset weights may lever/short
+  with no margin or borrow model; v2 models borrow/margin/cash
+  interest but with simplifications: borrow is a flat annual rate
+  (no locate/recall/hard-to-borrow spikes), forced liquidation is
+  proportional at next open (no intraday margin call, no maintenance
+  tiers), delisting recovery is the delist bar's open (no OTC/claim
+  value), dividends are gross cash (no withholding tax, no payment-date
+  lag), splits assume input bars already quoted post-split.
+- Partial fills cap by bar volume only (no queue position, no
+  intrabar path); spread/slippage are flat bps (no impact curve in the
+  backtest engine; see algo.c for impact models). Vol targeting uses
+  an approximate unscaled-return vol estimate. Walk-forward test
+  windows start flat with stitched cash (no position carry-over) and
+  strategy history restarts per window; DSR is the simplified
+  approximation (normality-based trial-max, user/estimated Sharpe
+  variance) — a warning indicator, not proof against overfitting.
+  Tearsheet monthly heatmap chunks bars into pseudo-months.
 - Mean-variance has no inequality constraints (weights can go
   negative / leveraged); shrinkage intensity is user-supplied.
 - Barrier/lookback assume continuous monitoring; discrete contracts

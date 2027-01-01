@@ -15,7 +15,9 @@ is called done. No parity claims with scikit-learn / PyTorch / Stan.
   performance metrics, single/multi-asset next-bar backtest,
   mean-variance and risk parity, algo core (Almgren-Chriss,
   Avellaneda-Stoikov, Kelly, VaR/ES, order-book analytics),
-  Python binding.
+  backtest v2 (corporate actions, borrow/margin, constraints,
+  vol targeting, partial fills, walk-forward + deflated Sharpe,
+  tearsheet), Python binding.
 - **librl** — bandits, MDP dynamic programming, tabular TD,
   DQN/A2C/PPO (PPO solves CartPole 3/3 seeds; DQN 1/3, documented),
   DDPG/TD3/SAC continuous control (SAC within ~3% of analytic LQR

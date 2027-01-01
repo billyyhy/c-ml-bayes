@@ -162,7 +162,12 @@ digital), SVI vol surface with arbitrage checks, Heston/Merton,
 Dupire local vol; Sharpe/Sortino/drawdown/Calmar metrics;
 single/multi-asset backtest where lookahead is impossible by
 construction (signal at close, execution at next open, costs +
-slippage, full accounting); mean-variance and risk parity; algo
+slippage, full accounting), v2 engine with corporate actions
+(split/dividend/delist), short borrow + margin/cash interest,
+weight/gross/net/leverage/turnover caps, drawdown stop, vol
+targeting, partial fills, per-asset spread, parameter sweep,
+walk-forward with deflated Sharpe, libplot tearsheet;
+mean-variance and risk parity; algo
 core mathematics — TWAP/VWAP/POV, Almgren-Chriss optimal execution,
 square-root impact, order-book analytics (microprice/OFI),
 Avellaneda-Stoikov market making, Kelly, VaR/ES; Python binding.
@@ -171,7 +176,8 @@ in+out parity exact, SVI recovery RMSE 5.5e-17, Heston/Merton
 degenerating to Black-Scholes, Almgren-Chriss vs numerical
 integration <1e-6, VaR/ES vs known normal values, multi-asset
 accounting identity every bar.
-Limits: bar-based, no corporate actions/margin/borrow cost,
+Limits: bar-based; borrow/margin/delist models are simplified
+(flat rates, next-open liquidation, open-price recovery);
 continuous-monitoring exotics, Monte Carlo stderr excludes
 discretisation bias, textbook algo models (no venue/latency/feed),
 research only — not a production trading system.

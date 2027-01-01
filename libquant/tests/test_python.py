@@ -32,5 +32,48 @@ mbars = np.array([[[100,100,100,100,1],[50,50,50,50,1]],
                   [[110,110,110,110,1],[50,50,50,50,1]]], dtype=float)
 mres = q.backtest_multi(mbars, lambda i,h,c,p,e: np.array([0.5,0.5]), initial_cash=10000, cost_bps=10)
 check("multi backtest runs", len(mres["equity"])==3 and mres["equity"][-1] > 10000)
+
+# --- v2: dividend+split, borrow, constraints, partial fill, WF, tearsheet
+bars = np.array([100.,100,98,49]).reshape(-1,1)
+r = q.backtest_multi2(bars, lambda i,h,c,p,e: [1.0], initial_cash=10000,
+    rebalance_every=10, record_weights=True,
+    corp_actions=[{"bar":2,"asset":0,"dividend":2.0},
+                  {"bar":3,"asset":0,"split_ratio":2.0}])
+check("py dividend+split equity flat", abs(r["equity"][-1]-10000)<1e-9 and abs(r["total_dividends"]-200)<1e-9 and abs(r["final_positions"][0]-200)<1e-9)
+r = q.backtest_multi2(np.full((3,1),100.), lambda i,h,c,p,e: [-1.0],
+    initial_cash=10000, rebalance_every=10, borrow_rate_annual=0.252)
+check("py borrow cost 20", abs(r["total_borrow_cost"]-20)<1e-9)
+r = q.backtest_multi2(np.full((2,2),100.), lambda i,h,c,p,e: [2,-1],
+    initial_cash=10000, rebalance_every=10, max_weight_per_asset=0.6, max_gross=1.0)
+check("py constraints", np.allclose(r["final_positions"],[50,-50]))
+vol_bars = np.tile(np.array([100.,100,100,100,100.]),(4,1,1))
+r = q.backtest_multi2(vol_bars, lambda i,h,c,p,e: [1.0], initial_cash=10000,
+    rebalance_every=10, participation_cap=0.1)
+check("py partial fill 30sh", abs(r["final_positions"][0]-30)<1e-9)
+rng = np.random.default_rng(7)
+n=400
+p0=100*np.cumprod(1+np.where(np.arange(n)<200,0.0015,-0.0005)+rng.normal(0,0.005,n))
+p1=100*np.cumprod(1+np.where(np.arange(n)<200,-0.0005,0.0015)+rng.normal(0,0.005,n))
+mb=np.column_stack([p0,p1])
+def mom_factory(lb):
+    def strat(i,h,c,p,e):
+        if i==0: return [1.0,0.0]
+        j=int(np.argmax(h[-1,:,0]/h[max(0,i-lb),:,0]))
+        w=[0.0,0.0]; w[j]=1.0; return w
+    return strat
+rows=q.param_sweep(mb,mom_factory,[5,20,60],initial_cash=100000,rebalance_every=5,cost_bps=5)
+check("py sweep 3 rows", len(rows)==3 and all(np.isfinite(x["sharpe"]) for x in rows))
+wf=q.walk_forward(mb,mom_factory,[5,20,60],150,50,initial_cash=100000,rebalance_every=5,cost_bps=5)
+check("py walk-forward folds/oos", len(wf["best_param"])==5 and len(wf["oos_equity"])==250)
+check("py DSR in [0,1]", 0<=wf["deflated_sharpe"]<=1)
+check("py deflated_sharpe trials", q.deflated_sharpe(np.tile([0.006,-0.003],126),1) > q.deflated_sharpe(np.tile([0.006,-0.003],126),1000))
+r = q.backtest_multi2(mb, mom_factory(20), initial_cash=100000, rebalance_every=5, record_weights=True)
+try:
+    out=q.tearsheet(r,"/tmp/libquant_tearsheet_py.svg")
+    svg=open(out).read()
+    check("py tearsheet svg", "<svg" in svg and "Monthly returns" in svg and "Exposure" in svg)
+except RuntimeError as exc:
+    print("tearsheet skipped:",exc)
+
 print("ALL PYTHON PASS" if fails==0 else f"{fails} FAILURES")
 sys.exit(1 if fails else 0)

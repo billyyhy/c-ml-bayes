@@ -369,3 +369,355 @@ def backtest_multi(bars, strategy, initial_cash=100_000.0, cost_bps=0.0,
         }
     finally:
         _lib.quant_backtest_multi_free(ctypes.byref(res))
+
+
+# ---------------- multi-asset v2 / walk-forward / tearsheet ----------------
+class _CorpAction(ctypes.Structure):
+    _fields_ = [("bar", _i), ("asset", _i), ("split_ratio", _d),
+                ("dividend", _d), ("delist", _i)]
+
+
+class _MultiConfig2(ctypes.Structure):
+    _fields_ = [("initial_cash", _d), ("cost_bps", _d), ("slippage_bps", _d),
+                ("rebalance_every", _i), ("record_weights", _i),
+                ("periods_per_year", _i),
+                ("corp_actions", ctypes.POINTER(_CorpAction)),
+                ("n_corp_actions", _i),
+                ("borrow_rates", _dp), ("borrow_rate_annual", _d),
+                ("margin_rate_annual", _d), ("cash_rate_annual", _d),
+                ("max_weight_per_asset", _d), ("max_gross", _d),
+                ("max_net", _d), ("max_leverage", _d),
+                ("max_turnover", _d), ("drawdown_stop", _d),
+                ("vol_target_annual", _d), ("vol_lookback", _i),
+                ("vol_max_scale", _d), ("participation_cap", _d),
+                ("spread_bps", _dp), ("exec_delay_bars", _i)]
+
+
+class _MultiResult2(ctypes.Structure):
+    _fields_ = [("n_bars", _i), ("n_assets", _i),
+                ("equity", _dp), ("cash_hist", _dp),
+                ("weights_hist", _dp), ("positions_hist", _dp),
+                ("gross_hist", _dp), ("net_hist", _dp),
+                ("trades", ctypes.POINTER(_MultiTrade)),
+                ("n_trades", _i), ("n_rebalances", _i),
+                ("total_costs", _d), ("total_spread_cost", _d),
+                ("total_slippage_cost", _d), ("total_dividends", _d),
+                ("total_borrow_cost", _d), ("total_margin_interest", _d),
+                ("total_cash_interest", _d), ("total_traded_notional", _d),
+                ("total_turnover", _d), ("avg_turnover", _d),
+                ("n_liquidations", _i), ("halted_bar", _i),
+                ("final_cash", _d), ("final_positions", _dp)]
+
+
+class _SweepRow(ctypes.Structure):
+    _fields_ = [("sharpe", _d), ("ann_return", _d),
+                ("max_drawdown", _d), ("final_equity", _d)]
+
+
+class _WalkForwardResult(ctypes.Structure):
+    _fields_ = [("n_folds", _i), ("best_param", ctypes.POINTER(_i)),
+                ("train_sharpe", _dp), ("test_sharpe", _dp),
+                ("oos_equity", _dp), ("oos_len", _i),
+                ("oos_sharpe", _d), ("oos_ann_return", _d),
+                ("oos_max_drawdown", _d), ("mean_train_test_gap", _d),
+                ("deflated_sharpe", _d)]
+
+
+_HAS_MULTI2 = hasattr(_lib, "quant_backtest_multi2")
+if _HAS_MULTI2:
+    _lib.quant_backtest_multi2.argtypes = [
+        ctypes.POINTER(_Bar), _i, _i, ctypes.POINTER(_MultiConfig2),
+        _MultiStrategy, ctypes.c_void_p, ctypes.POINTER(_MultiResult2)]
+    _lib.quant_backtest_multi2.restype = _i
+    _lib.quant_backtest_multi2_free.argtypes = [ctypes.POINTER(_MultiResult2)]
+    _lib.quant_backtest_multi2_free.restype = None
+    _lib.quant_param_sweep.argtypes = [
+        ctypes.POINTER(_Bar), _i, _i, ctypes.POINTER(_MultiConfig2),
+        _MultiStrategy, ctypes.POINTER(ctypes.c_void_p), _i,
+        ctypes.POINTER(_SweepRow)]
+    _lib.quant_param_sweep.restype = _i
+    _lib.quant_walk_forward.argtypes = [
+        ctypes.POINTER(_Bar), _i, _i, ctypes.POINTER(_MultiConfig2),
+        _MultiStrategy, ctypes.POINTER(ctypes.c_void_p), _i, _i, _i, _i,
+        ctypes.POINTER(_WalkForwardResult)]
+    _lib.quant_walk_forward.restype = _i
+    _lib.quant_walk_forward_free.argtypes = [
+        ctypes.POINTER(_WalkForwardResult)]
+    _lib.quant_walk_forward_free.restype = None
+    _lib.quant_deflated_sharpe.argtypes = [_dp, _i, _i, _d]
+    _lib.quant_deflated_sharpe.restype = _d
+
+
+def _bars3d(bars):
+    a = np.asarray(bars, dtype=np.float64)
+    if a.ndim == 2:
+        a = np.stack([a, a, a, a, np.zeros_like(a)], axis=-1)
+    if a.ndim != 3 or a.shape[2] != 5:
+        raise ValueError("bars must be (n_bars,n_assets) or (n_bars,n_assets,5)")
+    return np.ascontiguousarray(a)
+
+
+def _cfg2(n_assets, initial_cash=100_000.0, cost_bps=0.0, slippage_bps=0.0,
+          rebalance_every=1, record_weights=False, periods_per_year=252,
+          corp_actions=None, borrow_rates=None, borrow_rate_annual=0.0,
+          margin_rate_annual=0.0, cash_rate_annual=0.0,
+          max_weight_per_asset=0.0, max_gross=0.0, max_net=0.0,
+          max_leverage=0.0, max_turnover=0.0, drawdown_stop=0.0,
+          vol_target_annual=0.0, vol_lookback=63, vol_max_scale=3.0,
+          participation_cap=0.0, spread_bps=None, exec_delay_bars=0):
+    """Build (config, keepalive list). corp_actions: list of dicts with
+    bar, asset, split_ratio=0, dividend=0, delist=False. borrow_rates /
+    spread_bps: per-asset array-like or None. All limits 0 = off."""
+    keep = []
+    acts = None
+    if corp_actions:
+        acts = (_CorpAction * len(corp_actions))()
+        for k, a in enumerate(corp_actions):
+            acts[k] = _CorpAction(int(a["bar"]), int(a["asset"]),
+                                  float(a.get("split_ratio", 0.0)),
+                                  float(a.get("dividend", 0.0)),
+                                  int(bool(a.get("delist", False))))
+        keep.append(acts)
+    def _per_asset(x):
+        if x is None:
+            return None
+        arr = np.ascontiguousarray(np.asarray(x, dtype=np.float64).ravel())
+        if arr.size != n_assets:
+            raise ValueError(f"per-asset array must have {n_assets} entries")
+        keep.append(arr)
+        return _ptr(arr)
+    cfg = _MultiConfig2(
+        initial_cash, cost_bps, slippage_bps, int(rebalance_every),
+        int(bool(record_weights)), int(periods_per_year),
+        acts, len(corp_actions) if corp_actions else 0,
+        _per_asset(borrow_rates), borrow_rate_annual, margin_rate_annual,
+        cash_rate_annual, max_weight_per_asset, max_gross, max_net,
+        max_leverage, max_turnover, drawdown_stop, vol_target_annual,
+        int(vol_lookback), vol_max_scale, participation_cap,
+        _per_asset(spread_bps), int(exec_delay_bars))
+    return cfg, keep
+
+
+def _multi_cb(a, strategy, errors):
+    def _cb(_bars_ptr, i, na, cash, pos_ptr, equity, _ctx, w_out):
+        try:
+            pos = np.ctypeslib.as_array(pos_ptr, shape=(na,)).copy()
+            w = np.asarray(strategy(i, a[:i + 1].copy(), cash, pos, equity),
+                           dtype=np.float64).ravel()
+            if w.size != na:
+                raise ValueError(f"strategy returned {w.size} weights, "
+                                 f"expected {na}")
+            for j in range(na):
+                w_out[j] = w[j]
+        except Exception as exc:
+            errors.append(exc)
+            for j in range(na):
+                w_out[j] = 0.0
+    return _MultiStrategy(_cb)
+
+
+def backtest_multi2(bars, strategy, **kwargs):
+    """Multi-asset backtest v2: corporate actions (split/dividend/delist),
+    short borrow cost, margin/cash interest, weight/gross/net/leverage/
+    turnover caps, drawdown stop, vol targeting, partial fills
+    (participation_cap of bar volume, remainder carries), per-asset
+    bid-ask spread_bps (half-spread adverse), exec_delay_bars.
+    strategy(i, history, cash, positions, equity) -> target weights,
+    history truncated at bar i; executes next open (+delay).
+    See _cfg2 for kwargs. Returns dict incl. equity, cash, gross, net,
+    weights/positions (or None), trades, cost breakdown
+    (total_costs/spread/slippage/dividends/borrow/margin/cash interest),
+    turnover, n_liquidations, halted_bar, final positions."""
+    if not _HAS_MULTI2:
+        raise RuntimeError("libquant.so lacks quant_backtest_multi2; rebuild")
+    a = _bars3d(bars)
+    n_bars, n_assets = a.shape[0], a.shape[1]
+    cfg, _keep = _cfg2(n_assets, **kwargs)
+    errors = []
+    cb = _multi_cb(a, strategy, errors)
+    res = _MultiResult2()
+    rc = _lib.quant_backtest_multi2(
+        a.ctypes.data_as(ctypes.POINTER(_Bar)), n_bars, n_assets,
+        ctypes.byref(cfg), cb, None, ctypes.byref(res))
+    if errors:
+        if rc == 0:
+            _lib.quant_backtest_multi2_free(ctypes.byref(res))
+        raise errors[0]
+    if rc != 0:
+        raise ValueError(f"quant_backtest_multi2 failed (rc={rc})")
+    try:
+        def _copy(ptr, shape):
+            return None if not ptr else np.ctypeslib.as_array(
+                ptr, shape=shape).copy()
+        out = {
+            "equity": _copy(res.equity, (n_bars,)),
+            "cash": _copy(res.cash_hist, (n_bars,)),
+            "gross": _copy(res.gross_hist, (n_bars,)),
+            "net": _copy(res.net_hist, (n_bars,)),
+            "weights": _copy(res.weights_hist, (n_bars, n_assets)),
+            "positions": _copy(res.positions_hist, (n_bars, n_assets)),
+            "trades": [{"bar": res.trades[t].bar, "asset": res.trades[t].asset,
+                        "price": res.trades[t].price, "qty": res.trades[t].qty,
+                        "cost": res.trades[t].cost}
+                       for t in range(res.n_trades)],
+            "n_rebalances": res.n_rebalances,
+            "n_liquidations": res.n_liquidations,
+            "halted_bar": res.halted_bar,
+            "final_cash": res.final_cash,
+            "final_positions": _copy(res.final_positions, (n_assets,)),
+        }
+        for f in ("total_costs", "total_spread_cost", "total_slippage_cost",
+                  "total_dividends", "total_borrow_cost",
+                  "total_margin_interest", "total_cash_interest",
+                  "total_traded_notional", "total_turnover", "avg_turnover"):
+            out[f] = getattr(res, f)
+        return out
+    finally:
+        _lib.quant_backtest_multi2_free(ctypes.byref(res))
+
+
+def param_sweep(bars, strategy_factory, params, **kwargs):
+    """Run backtest_multi2 per parameter; strategy_factory(param) returns
+    a strategy callable. Returns list of dicts (param, sharpe, ann_return,
+    max_drawdown, final_equity). Full-sample: overfitting risk, see
+    walk_forward / deflated_sharpe."""
+    if not _HAS_MULTI2:
+        raise RuntimeError("libquant.so lacks quant_param_sweep; rebuild")
+    # Implemented via repeated backtest_multi2 for callback simplicity;
+    # the C quant_param_sweep is used by walk_forward internally.
+    ppy = kwargs.get("periods_per_year", 252)
+    rows = []
+    for p in params:
+        r = backtest_multi2(bars, strategy_factory(p), **kwargs)
+        eq = r["equity"]
+        ret = np.diff(eq) / eq[:-1]
+        mdd, _ = max_drawdown(eq)
+        rows.append({"param": p, "sharpe": sharpe(ret, periods_per_year=ppy),
+                     "ann_return": annualized_return(ret, ppy),
+                     "max_drawdown": mdd, "final_equity": eq[-1]})
+    return rows
+
+
+def walk_forward(bars, strategy_factory, params, train_len, test_len,
+                 step=None, **kwargs):
+    """Walk-forward: per fold pick best train-Sharpe param (selection on
+    train window only), evaluate on the following test window, stitch
+    OOS equity. strategy_factory(param) -> strategy; NOTE the strategy
+    sees history truncated within each window (indices restart).
+    Returns dict(best_param, train_sharpe, test_sharpe, oos_equity,
+    oos_sharpe, oos_ann_return, oos_max_drawdown, mean_train_test_gap,
+    deflated_sharpe)."""
+    if not _HAS_MULTI2:
+        raise RuntimeError("libquant.so lacks quant_walk_forward; rebuild")
+    a = _bars3d(bars)
+    n_bars, n_assets = a.shape[0], a.shape[1]
+    cfg, _keep = _cfg2(n_assets, **kwargs)
+    # One C callback dispatching on ctx = param index. The C engine calls
+    # with bars pointer into the full array offset by window start; we
+    # cannot recover the window offset from the pointer reliably, so the
+    # strategy receives history reconstructed from the pointer offset
+    # relative to the array base.
+    base = a.ctypes.data
+    bar_bytes = 5 * 8
+    strategies = [strategy_factory(p) for p in params]
+    errors = []
+
+    def _cb(bars_ptr, i, na, cash, pos_ptr, equity, ctx, w_out):
+        try:
+            idx = ctx if ctx is not None else 0
+            offset = (ctypes.cast(bars_ptr, ctypes.c_void_p).value - base) \
+                // (bar_bytes * na)
+            pos = np.ctypeslib.as_array(pos_ptr, shape=(na,)).copy()
+            hist = a[offset:offset + i + 1].copy()
+            w = np.asarray(strategies[idx](i, hist, cash, pos, equity),
+                           dtype=np.float64).ravel()
+            for j in range(na):
+                w_out[j] = w[j]
+        except Exception as exc:
+            errors.append(exc)
+            for j in range(na):
+                w_out[j] = 0.0
+
+    cb = _MultiStrategy(_cb)
+    ctxs = (ctypes.c_void_p * len(params))(*range(len(params)))
+    res = _WalkForwardResult()
+    rc = _lib.quant_walk_forward(
+        a.ctypes.data_as(ctypes.POINTER(_Bar)), n_bars, n_assets,
+        ctypes.byref(cfg), cb, ctxs, len(params), int(train_len),
+        int(test_len), int(step or 0), ctypes.byref(res))
+    if errors:
+        if rc == 0:
+            _lib.quant_walk_forward_free(ctypes.byref(res))
+        raise errors[0]
+    if rc != 0:
+        raise ValueError(f"quant_walk_forward failed (rc={rc})")
+    try:
+        nf = res.n_folds
+        return {
+            "best_param": [params[res.best_param[k]] for k in range(nf)],
+            "train_sharpe": np.ctypeslib.as_array(
+                res.train_sharpe, shape=(nf,)).copy(),
+            "test_sharpe": np.ctypeslib.as_array(
+                res.test_sharpe, shape=(nf,)).copy(),
+            "oos_equity": np.ctypeslib.as_array(
+                res.oos_equity, shape=(res.oos_len,)).copy(),
+            "oos_sharpe": res.oos_sharpe,
+            "oos_ann_return": res.oos_ann_return,
+            "oos_max_drawdown": res.oos_max_drawdown,
+            "mean_train_test_gap": res.mean_train_test_gap,
+            "deflated_sharpe": res.deflated_sharpe,
+        }
+    finally:
+        _lib.quant_walk_forward_free(ctypes.byref(res))
+
+
+def deflated_sharpe(returns, n_trials=1, sharpe_var=0.0):
+    """Simplified deflated Sharpe probability (Bailey & Lopez de Prado):
+    P(true Sharpe > expected max under null across n_trials)."""
+    a = _arr(returns)
+    return _lib.quant_deflated_sharpe(_ptr(a), a.size, int(n_trials),
+                                      sharpe_var)
+
+
+def tearsheet(result, path, periods_per_year=252, rolling_window=63,
+              bars_per_month=21, title="Backtest tearsheet"):
+    """Render SVG tearsheet (equity, drawdown, rolling Sharpe, monthly
+    returns diverging heatmap, exposure, log equity) via libplot.
+    result: dict from backtest_multi2 (needs equity; weights/gross/net
+    used for exposure). Requires libquant_tearsheet.so next to
+    libquant.so (built when sibling libplot present; override path with
+    LIBQUANT_TEARSHEET_SO). Returns path."""
+    so = os.environ.get(
+        "LIBQUANT_TEARSHEET_SO",
+        str(Path(_lib_path).resolve().parent / "libquant_tearsheet.so"))
+    if not os.path.exists(so):
+        raise RuntimeError(
+            f"tearsheet module not built ({so} missing); build with "
+            "sibling libplot present: make libquant_tearsheet.so")
+    lib = ctypes.CDLL(so)
+    lib.quant_tearsheet_svg.argtypes = [
+        ctypes.c_char_p, _dp, _i, _dp, _i, _dp, _dp, _i, _i, _i,
+        ctypes.c_char_p]
+    lib.quant_tearsheet_svg.restype = _i
+    eq = _arr(result["equity"])
+    w = result.get("weights")
+    n_assets = 0
+    wptr = None
+    if w is not None:
+        w = np.ascontiguousarray(np.asarray(w, dtype=np.float64))
+        n_assets = w.shape[1]
+        wptr = _ptr(w)
+    def _opt(x):
+        if x is None:
+            return None, None
+        arr = _arr(x)
+        return arr, _ptr(arr)
+    g, gptr = _opt(result.get("gross"))
+    n_, nptr = _opt(result.get("net"))
+    rc = lib.quant_tearsheet_svg(
+        str(path).encode(), _ptr(eq), eq.size, wptr, n_assets, gptr, nptr,
+        int(periods_per_year), int(rolling_window), int(bars_per_month),
+        title.encode() if title else None)
+    if rc != 0:
+        raise ValueError(f"tearsheet failed (rc={rc})")
+    return str(path)

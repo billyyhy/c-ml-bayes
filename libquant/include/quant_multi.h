@@ -80,6 +80,145 @@ int quant_backtest_multi(const QuantBar *bars, int n_bars, int n_assets,
                          QuantMultiResult *out);
 void quant_backtest_multi_free(QuantMultiResult *r);
 
+/* ================= v2 engine =================
+   Adds corporate actions, short borrow cost, margin/cash interest,
+   constraints, richer execution model.  All limits 0 = off.
+   Prices are RAW (unadjusted): on a split ex-date the input bars are
+   assumed already quoted post-split and positions are multiplied by
+   split_ratio, so equity is continuous.  Dividends are cash per share
+   paid at the START of the ex-date bar to holders from the prior close
+   (shorts pay: cash += pos*dividend with pos<0).  Delisting at bar i
+   liquidates the position at bar i's open (the assumed recovery price)
+   and freezes the asset (target weight forced to 0 thereafter); any
+   post-delist recovery/OTC value is NOT modelled.
+   Daily accrual at each close, periods_per_year bars per year:
+     borrow cost  = sum_j max(-pos_j,0)*close_j * borrow_rate_j/ppy
+     margin int.  = max(-cash,0) * margin_rate/ppy   (cash<0)
+     cash int.    = max( cash,0) * cash_rate/ppy
+   all deducted/credited to cash before marking equity that bar.
+   Constraints are applied to target weights at decision time, in order:
+   per-asset clip -> gross scale -> net scale -> vol-target scale.
+   max_leverage is additionally enforced at every close: if
+   gross_notional/equity > max_leverage (or equity<=0 with positions),
+   a proportional liquidation to the cap is queued for next open
+   (simplified forced liquidation; no intraday margin call, no
+   maintenance-margin tiers, no borrow recall/locate).
+   drawdown_stop>0: if close equity drawdown from peak >= stop, all
+   positions liquidate at next open and trading halts permanently.
+   Execution: decision at close i executes at open i+1+exec_delay_bars.
+   Exec price = open*(1 +/- (slippage_bps + spread_bps_j/2)/1e4).
+   participation_cap>0 caps |dq| <= cap*volume of the execution bar;
+   the unfilled remainder carries to subsequent opens until filled or
+   replaced by a newer decision.  max_turnover caps gross traded
+   notional/equity per execution by scaling all dq proportionally. */
+typedef struct {
+  int bar;          /* ex-date bar index */
+  int asset;
+  double split_ratio; /* >0, e.g. 2.0 for 2-for-1; 0 or 1 = no split */
+  double dividend;    /* cash per share (>=0), 0 = none */
+  int delist;         /* nonzero: liquidate at this bar's open, freeze */
+} QuantCorpAction;
+
+typedef struct {
+  double initial_cash;
+  double cost_bps;
+  double slippage_bps;
+  int rebalance_every;
+  int record_weights;
+  int periods_per_year;        /* <=0 -> 252 */
+  const QuantCorpAction *corp_actions; int n_corp_actions;
+  const double *borrow_rates;  /* per-asset annual, or NULL */
+  double borrow_rate_annual;   /* scalar fallback if borrow_rates NULL */
+  double margin_rate_annual;
+  double cash_rate_annual;
+  double max_weight_per_asset; /* |w_j| cap, 0=off */
+  double max_gross;            /* sum|w| cap at decision, 0=off */
+  double max_net;              /* |sum w| cap at decision, 0=off */
+  double max_leverage;         /* gross/equity cap enforced daily, 0=off */
+  double max_turnover;         /* per-execution gross turnover cap, 0=off */
+  double drawdown_stop;        /* fraction, 0=off */
+  double vol_target_annual;    /* 0=off */
+  int vol_lookback;            /* bars of equity returns, <=0 -> 63 */
+  double vol_max_scale;        /* cap on vol scale, <=0 -> 3 */
+  double participation_cap;    /* fraction of bar volume, 0=off */
+  const double *spread_bps;    /* per-asset full bid-ask spread, or NULL */
+  int exec_delay_bars;         /* extra bars beyond next open, >=0 */
+} QuantMultiConfig2;
+
+typedef struct {
+  int n_bars, n_assets;
+  double *equity, *cash_hist;
+  double *weights_hist, *positions_hist; /* NULL unless record_weights */
+  double *gross_hist, *net_hist;         /* always recorded */
+  QuantMultiTrade *trades; int n_trades;
+  int n_rebalances;
+  double total_costs;          /* commissions only */
+  double total_spread_cost;    /* half-spread component of exec prices */
+  double total_slippage_cost;
+  double total_dividends;      /* net cash received (shorts pay, negative) */
+  double total_borrow_cost;
+  double total_margin_interest;
+  double total_cash_interest;
+  double total_traded_notional;
+  double total_turnover, avg_turnover;
+  int n_liquidations;          /* forced-liquidation events */
+  int halted_bar;              /* drawdown-stop decision bar, -1 if none */
+  double final_cash;
+  double *final_positions;
+} QuantMultiResult2;
+
+int quant_backtest_multi2(const QuantBar *bars, int n_bars, int n_assets,
+                          const QuantMultiConfig2 *cfg,
+                          QuantMultiStrategy strat, void *ctx,
+                          QuantMultiResult2 *out);
+void quant_backtest_multi2_free(QuantMultiResult2 *r);
+
+/* ---- parameter sweep + walk-forward ----
+   A parameterised strategy is just QuantMultiStrategy with a different
+   ctx per parameter set.  Sweep runs the full sample per ctx and reports
+   annualised Sharpe/return/max-drawdown of the equity curve.
+   Walk-forward: for each fold, sweep params on bars [s, s+train),
+   pick best train Sharpe, run that ctx on test bars [s+train, +test)
+   starting from the stitched OOS equity (cash only, flat), stitch OOS
+   equity; advance s by step (<=0 -> test_len).  Selection uses train
+   data only; the test run's strategy sees only test-window bars
+   (history indices restart at 0 within each window run).
+   Overfitting diagnostics: train/test Sharpe gap per fold and a
+   simplified deflated Sharpe ratio (Bailey & Lopez de Prado): DSR is
+   the probability the true Sharpe exceeds the expected maximum Sharpe
+   under the null across n_trials, adjusting for skew/kurtosis.
+   It is an approximation, not proof against overfitting. */
+typedef struct {
+  double sharpe, ann_return, max_drawdown, final_equity;
+} QuantSweepRow;
+int quant_param_sweep(const QuantBar *bars, int n_bars, int n_assets,
+                      const QuantMultiConfig2 *cfg,
+                      QuantMultiStrategy strat, void *const *ctxs,
+                      int n_params, QuantSweepRow *rows_out);
+
+typedef struct {
+  int n_folds;
+  int *best_param;        /* n_folds */
+  double *train_sharpe;   /* n_folds, best param on train */
+  double *test_sharpe;    /* n_folds, same param on test */
+  double *oos_equity;     /* stitched test equity, length oos_len */
+  int oos_len;
+  double oos_sharpe, oos_ann_return, oos_max_drawdown;
+  double mean_train_test_gap; /* mean(train_sharpe - test_sharpe) */
+  double deflated_sharpe;     /* DSR of stitched OOS returns vs n_params trials */
+} QuantWalkForwardResult;
+int quant_walk_forward(const QuantBar *bars, int n_bars, int n_assets,
+                       const QuantMultiConfig2 *cfg,
+                       QuantMultiStrategy strat, void *const *ctxs,
+                       int n_params, int train_len, int test_len, int step,
+                       QuantWalkForwardResult *out);
+void quant_walk_forward_free(QuantWalkForwardResult *r);
+/* Simplified deflated Sharpe probability in [0,1].  ret: per-period
+   returns (n>=3), n_trials>=1, sharpe_var: variance of Sharpe estimates
+   across trials (per-period units); <=0 estimates it as 1/(n-1). */
+double quant_deflated_sharpe(const double *ret, int n, int n_trials,
+                             double sharpe_var);
+
 #ifdef __cplusplus
 }
 #endif
