@@ -54,8 +54,51 @@
 - 已知：hierarchical logistic geometry 難，ESS ~100/2000 draws，
   結果要連 ESS 一齊報告，唔好只報 posterior mean
 
+## Phase 6（2027-01-01 完成）：Bayes 深化
+Repo 名 c-ml-bayes，Bayes 係招牌，呢期集中補齊推斷方法同模型檢查。
+
+- 近似推斷 src/vi.c：ADVI mean-field + full-rank（reparameterization
+  gradient + Adam）、Laplace（L-BFGS MAP + numeric Hessian）、
+  Pathfinder 簡化版（L-BFGS 路徑上逐點 diagonal-Laplace ELBO 揀最佳；
+  同原版差異：無 full inverse-Hessian 路徑估計、無 importance
+  resampling、單路徑唔係 multi-path）
+  - 驗證（相關 Gaussian rho=0.8）：Laplace/Pathfinder 對 exact 解；
+    ADVI mean-field sd~0.64 低估真值 1.0（理論 sqrt(1-rho^2)=0.6，
+    低估 variance 係 mean-field 預期行為，唔係 bug）；
+    full-rank 回收 cov01=0.82（真 0.8）
+- MCMC 擴充 src/mcmc.c：adaptive MH（Haario covariance adaptation）、
+  coordinate slice sampling、Gibbs（Normal conjugate 示範）
+- 模型庫 src/models2.c：GLM logistic/Poisson/negative-binomial、
+  robust Student-t regression、local-level state-space（Kalman）、
+  GP regression exact marginal likelihood（hyperparameter 可 NUTS）、
+  2-component normal mixture
+  - 參數回收全部 PASS；robust-t 喺 5% outlier 下 beta 誤差 <0.02
+  - 警告：mixture 有 label switching，post-processing 要按 mu 排序識別；
+    GP 係 O(n^3)，n 大要用近似（未做）
+- 模型檢查 src/checks.c：posterior/prior predictive check（Bayesian
+  p-value）、PSIS-LOO（Pareto k 診斷，PWM GPD fit）、WAIC、E-BFMI、
+  divergence 報告
+  - PSIS-LOO 對 exact LOO（normal mean 模型）：-43.68 vs -43.72，
+    p_loo=0.99（真 1），max k=0.038
+- SBC 框架 src/sbc.c：通用 harness（prior sampler + simulator +
+  fit callback），rank histogram chi2
+  - 正確 sampler chi2=7.05（df=9）；故意偏移 +0.8 嘅錯誤 sampler
+    chi2=608——分辨能力實證
+- Python binding 擴充：advi/laplace/pathfinder/mh_sample/
+  slice_sample/loo_psis/waic
+
+已知限制：
+- ADVI 偏差：mean-field 低估 variance、full-rank 仍假設 Gaussian，
+  多峰/skew posterior 唔啱；ELBO 係隨機估計，唔好跨模型直接比較
+- Pathfinder 係簡化版，唔好同 Stan 嘅 Pathfinder 混為一談
+- PSIS GPD 用 PWM 估計（原版用 Zhang-Stephens），k 接近 0.7 邊界時
+  要保守解讀；k>0.7 嘅 observation 應該 refit 或 moment matching（未做）
+- models2 部分模型 gradient 用 finite difference（negbin/robust/
+  state-space/GP/mixture），dim 大時慢；GLM logistic/Poisson 係 analytic
+
 ## 路線圖
-- 之後：同 libml 整合、更多 built-in models、ESS 對照 Stan
+- 之後：同 libml 整合、ESS 對照 Stan、GP 近似（inducing points）、
+  moment-matching LOO、Stan 式 Pathfinder
 
 ## 用法
     make test

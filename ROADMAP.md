@@ -7,8 +7,10 @@ is called done. No parity claims with scikit-learn / PyTorch / Stan.
 ## Done
 
 - **libbayes** — autodiff, HMC/NUTS (dual averaging, diagonal/dense
-  mass), constraint transforms, MVN/LKJ, R-hat/ESS, SBC-validated,
-  Python binding, hierarchical logistic calibration model.
+  mass), ADVI (mean-field/full-rank), Laplace, simplified Pathfinder,
+  adaptive MH/slice/Gibbs, GLM/GP/state-space/mixture model library,
+  PSIS-LOO/WAIC/PPC/E-BFMI model checking, generic SBC harness,
+  constraint transforms, MVN/LKJ, R-hat/ESS, Python binding.
 - **libquant** — Black-Scholes/Greeks/implied vol, performance
   metrics, next-bar backtest with costs/slippage, mean-variance
   (shrinkage covariance) and risk parity. Python binding pending.
@@ -34,6 +36,8 @@ is called done. No parity claims with scikit-learn / PyTorch / Stan.
 - Python bindings for libquant / librl / libts / libstats
 - libml: concat/slice tensor ops, UMAP, SVM multiclass, GP ARD
 - Examples gallery (each example runnable, output checked)
+- libbayes: GP inducing-point approximation, moment-matching LOO,
+  full Stan-style Pathfinder, ESS calibration vs Stan
 
 ## Principles
 

@@ -11,7 +11,7 @@ documented in each library's README.
 
 | Library | What it does |
 |---|---|
-| [`libbayes/`](libbayes/) | Reverse-mode autodiff, NUTS sampler (dual-averaging step size, diagonal/dense mass matrix), constraint transforms with Jacobians, MVN/LKJ, R-hat/ESS diagnostics, hierarchical logistic model |
+| [`libbayes/`](libbayes/) | Reverse-mode autodiff, NUTS (dual averaging, diagonal/dense mass), ADVI/Laplace/Pathfinder, adaptive MH/slice/Gibbs, GLM/GP/state-space/mixture models, PSIS-LOO/WAIC/PPC/E-BFMI, SBC harness, constraint transforms, MVN/LKJ |
 | [`libquant/`](libquant/) | Black-Scholes + Greeks + implied vol, performance metrics, event-driven backtest (next-bar execution, costs/slippage), mean-variance + risk parity |
 | [`librl/`](librl/) | Reinforcement learning: bandits (UCB, Thompson), MDP dynamic programming, tabular TD, DQN/A2C/PPO, DDPG/TD3/SAC, CartPole/Pendulum/LQR environments |
 | [`libts/`](libts/) | Time series: ACF/PACF, AR/ARMA, GARCH(1,1), Kalman filter/smoother, ADF test, forecasts with intervals |

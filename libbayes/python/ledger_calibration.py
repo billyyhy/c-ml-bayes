@@ -40,7 +40,7 @@ def fit(scored):
 
 if __name__ == "__main__":
     path = sys.argv[1] if len(sys.argv)>1 else \
-        "ledger.csv"
+        "/home/hatch/workspace/goals/goal/hidden_files/prediction-ledger/ledger.csv"
     rows, scored = load_ledger(path)
     print(f"ledger rows={len(rows)} scored={len(scored)}")
     if len(scored) < 60:

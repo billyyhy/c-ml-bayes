@@ -110,3 +110,104 @@ def nuts_sample_hier_logistic(y, t_idx, X, chains=4, warmup=1000, draws=500,
             chains, draws, dim, buf.ctypes.data_as(ctypes.POINTER(ctypes.c_double)))
         out[name] = buf
     return out
+
+# ---- Phase 6 bindings ----
+class _GaussApprox(ctypes.Structure):
+    _fields_ = [("mean", ctypes.POINTER(ctypes.c_double)),
+                ("sd", ctypes.POINTER(ctypes.c_double)),
+                ("cov", ctypes.POINTER(ctypes.c_double)),
+                ("elbo", ctypes.c_double), ("dim", ctypes.c_int),
+                ("iters", ctypes.c_int)]
+
+class _McmcResult(ctypes.Structure):
+    _fields_ = [("draws", ctypes.POINTER(ctypes.c_double)),
+                ("accept_rate", ctypes.c_double),
+                ("n_draws", ctypes.c_int), ("dim", ctypes.c_int)]
+
+def _make_cb(logpost, dim):
+    def _cb(theta_p, grad_p, _ctx):
+        theta = np.ctypeslib.as_array(theta_p, shape=(dim,)).copy()
+        lp, grad = logpost(theta)
+        np.ctypeslib.as_array(grad_p, shape=(dim,))[:] = grad
+        return float(lp)
+    return _LOGPOST(_cb)
+
+def _approx_out(res, dim):
+    out = {"mean": np.ctypeslib.as_array(res.mean, shape=(dim,)).copy(),
+           "sd": np.ctypeslib.as_array(res.sd, shape=(dim,)).copy(),
+           "cov": np.ctypeslib.as_array(res.cov, shape=(dim, dim)).copy(),
+           "elbo": res.elbo}
+    _lib.bayes_gauss_approx_free(ctypes.byref(res))
+    return out
+
+def advi(logpost, dim, full_rank=False, iters=3000, samples_per_iter=8,
+         lr=0.05, seed=42):
+    cb = _make_cb(logpost, dim); res = _GaussApprox()
+    rc = _lib.bayes_advi(cb, None, dim, 1 if full_rank else 0, iters,
+                         samples_per_iter, ctypes.c_double(lr), seed, ctypes.byref(res))
+    if rc != 0: raise RuntimeError(f"bayes_advi rc={rc}")
+    return _approx_out(res, dim)
+
+def laplace(logpost, dim, init=None):
+    cb = _make_cb(logpost, dim); res = _GaussApprox()
+    init_p = None
+    if init is not None:
+        a = np.ascontiguousarray(init, dtype=np.float64)
+        init_p = a.ctypes.data_as(ctypes.POINTER(ctypes.c_double))
+    rc = _lib.bayes_laplace(cb, None, dim, init_p, ctypes.byref(res))
+    if rc != 0: raise RuntimeError(f"bayes_laplace rc={rc}")
+    return _approx_out(res, dim)
+
+def pathfinder(logpost, dim, init=None):
+    cb = _make_cb(logpost, dim); res = _GaussApprox()
+    init_p = None
+    if init is not None:
+        a = np.ascontiguousarray(init, dtype=np.float64)
+        init_p = a.ctypes.data_as(ctypes.POINTER(ctypes.c_double))
+    rc = _lib.bayes_pathfinder(cb, None, dim, init_p, ctypes.byref(res))
+    if rc != 0: raise RuntimeError(f"bayes_pathfinder rc={rc}")
+    return _approx_out(res, dim)
+
+def mh_sample(logpost, dim, warmup=2000, draws=10000, seed=7):
+    cb = _make_cb(logpost, dim); res = _McmcResult()
+    rc = _lib.bayes_mh_sample(cb, None, dim, warmup, draws, seed, ctypes.byref(res))
+    if rc != 0: raise RuntimeError(f"bayes_mh_sample rc={rc}")
+    out = {"draws": np.ctypeslib.as_array(res.draws, shape=(draws, dim)).copy(),
+           "accept_rate": res.accept_rate}
+    _lib.bayes_mcmc_result_free(ctypes.byref(res))
+    return out
+
+def slice_sample(logpost, dim, width=1.0, warmup=500, draws=10000, seed=8):
+    cb = _make_cb(logpost, dim); res = _McmcResult()
+    rc = _lib.bayes_slice_sample(cb, None, dim, ctypes.c_double(width), warmup, draws, seed,
+                                 ctypes.byref(res))
+    if rc != 0: raise RuntimeError(f"bayes_slice_sample rc={rc}")
+    out = {"draws": np.ctypeslib.as_array(res.draws, shape=(draws, dim)).copy()}
+    _lib.bayes_mcmc_result_free(ctypes.byref(res))
+    return out
+
+class _Loo(ctypes.Structure):
+    _fields_ = [("elpd_loo", ctypes.c_double), ("p_loo", ctypes.c_double),
+                ("se_elpd", ctypes.c_double), ("max_k", ctypes.c_double),
+                ("n_bad_k", ctypes.c_int)]
+class _Waic(ctypes.Structure):
+    _fields_ = [("elpd_waic", ctypes.c_double), ("p_waic", ctypes.c_double)]
+
+def loo_psis(loglik):
+    """loglik: (S, n) pointwise log likelihood."""
+    ll = np.ascontiguousarray(loglik, dtype=np.float64)
+    S, n = ll.shape
+    res = _Loo(); k = np.empty(n)
+    rc = _lib.bayes_loo_psis(ll.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                             S, n, ctypes.byref(res),
+                             k.ctypes.data_as(ctypes.POINTER(ctypes.c_double)))
+    if rc != 0: raise RuntimeError(f"bayes_loo_psis rc={rc}")
+    return {"elpd_loo": res.elpd_loo, "p_loo": res.p_loo, "se": res.se_elpd,
+            "max_k": res.max_k, "n_bad_k": res.n_bad_k, "k": k}
+
+def waic(loglik):
+    ll = np.ascontiguousarray(loglik, dtype=np.float64)
+    S, n = ll.shape; res = _Waic()
+    _lib.bayes_waic(ll.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                    S, n, ctypes.byref(res))
+    return {"elpd_waic": res.elpd_waic, "p_waic": res.p_waic}

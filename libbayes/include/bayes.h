@@ -130,3 +130,92 @@ typedef struct { const double *y; const int *t_idx; const double *X;
                  int n, G, P; } BayesHierLogistic;
 double bayes_hier_logistic_logpost(const double *theta, double *grad, void *ctx);
 #endif
+
+/* ---------- Phase 6: approximate inference (vi.c) ---------- */
+typedef struct { double *mean, *sd, *cov; double elbo; int dim, iters; } BayesGaussApprox;
+void bayes_gauss_approx_free(BayesGaussApprox *a);
+/* ADVI: full_rank=0 mean-field, 1 full-rank (Cholesky factor). */
+int bayes_advi(BayesLogPost lp, void *ctx, int dim, int full_rank,
+               int iters, int samples_per_iter, double lr,
+               unsigned long long seed, BayesGaussApprox *out);
+/* Laplace: MAP via L-BFGS, cov = inv(-Hessian) (numeric Hessian of grad). */
+int bayes_laplace(BayesLogPost lp, void *ctx, int dim, const double *init,
+                  BayesGaussApprox *out);
+/* Simplified Pathfinder: L-BFGS path, Gaussian from inverse-Hessian
+ * approximation at the best point along the path. NOT the full
+ * Zhang et al. multi-path ELBO-selected algorithm. */
+int bayes_pathfinder(BayesLogPost lp, void *ctx, int dim, const double *init,
+                     BayesGaussApprox *out);
+
+/* ---------- Phase 6: MCMC expansion (mcmc.c) ---------- */
+typedef struct { double *draws; double accept_rate; int n_draws, dim; } BayesMcmcResult;
+void bayes_mcmc_result_free(BayesMcmcResult *r);
+/* Adaptive random-walk MH (Haario covariance adaptation in warmup). */
+int bayes_mh_sample(BayesLogPost lp, void *ctx, int dim, int warmup, int draws,
+                    unsigned long long seed, BayesMcmcResult *out);
+/* Coordinate slice sampling (stepping-out + shrinkage), width per dim. */
+int bayes_slice_sample(BayesLogPost lp, void *ctx, int dim, double width,
+                       int warmup, int draws, unsigned long long seed,
+                       BayesMcmcResult *out);
+/* Gibbs for Normal(mu,sigma2) conjugate model:
+ * mu|sigma2 ~ N(mu0, sigma2/kappa0), sigma2 ~ InvGamma(a0,b0).
+ * draws layout: n x 2 (mu, sigma). */
+int bayes_gibbs_normal(const double *y, int n, double mu0, double kappa0,
+                       double a0, double b0, int warmup, int draws,
+                       unsigned long long seed, BayesMcmcResult *out);
+
+/* ---------- Phase 6: model library (models2.c) ----------
+ * All logposts: theta -> log posterior (weak priors included),
+ * gradient analytic where cheap, else central finite difference. */
+typedef struct { const double *y; const double *X; int n, P; } BayesGlm;
+double bayes_glm_logistic_logpost(const double *th, double *g, void *ctx);
+double bayes_glm_poisson_logpost(const double *th, double *g, void *ctx);
+/* NegBin: theta = [beta(P), log_phi]; Var = mu + mu^2/phi. */
+double bayes_glm_negbin_logpost(const double *th, double *g, void *ctx);
+/* Robust Student-t regression: theta = [beta(P), log_sigma], nu fixed 4. */
+double bayes_robust_t_logpost(const double *th, double *g, void *ctx);
+/* Local-level state space via Kalman filter:
+ * theta = [log_sigma_obs, log_sigma_state]; y length n. */
+typedef struct { const double *y; int n; } BayesLocalLevel;
+double bayes_local_level_logpost(const double *th, double *g, void *ctx);
+/* GP regression exact marginal likelihood, RBF kernel:
+ * theta = [log_ell, log_sigma_f, log_sigma_n, mean]. O(n^3). */
+typedef struct { const double *x; const double *y; int n; } BayesGp;
+double bayes_gp_logpost(const double *th, double *g, void *ctx);
+/* 2-component normal mixture: theta=[logit_w, mu1, log_sd1, mu2, log_sd2].
+ * WARNING: label switching; identify by ordering mu in post-processing. */
+typedef struct { const double *y; int n; } BayesMixture2;
+double bayes_mixture2_logpost(const double *th, double *g, void *ctx);
+
+/* ---------- Phase 6: model checking (checks.c) ---------- */
+typedef double (*BayesTestStat)(const double *y, int n, void *ctx);
+double bayes_stat_mean(const double *y, int n, void *ctx);
+double bayes_stat_sd(const double *y, int n, void *ctx);
+double bayes_stat_max(const double *y, int n, void *ctx);
+/* Posterior/prior predictive check: yrep is S x n. Returns Bayesian
+ * p-value P(T(yrep) >= T(y)); obs_stat/rep_mean filled if non-NULL. */
+double bayes_predictive_pvalue(const double *y, const double *yrep, int S, int n,
+                               BayesTestStat stat, void *ctx,
+                               double *obs_stat, double *rep_mean);
+typedef struct { double elpd_loo, p_loo, se_elpd, max_k; int n_bad_k; } BayesLoo;
+typedef struct { double elpd_waic, p_waic; } BayesWaic;
+/* loglik: S x n pointwise log likelihood. PSIS-LOO with Pareto k. */
+int bayes_loo_psis(const double *loglik, int S, int n, BayesLoo *out, double *k_out);
+int bayes_waic(const double *loglik, int S, int n, BayesWaic *out);
+/* E-BFMI per chain from energy draws (chains x n). <0.3 is a warning. */
+void bayes_ebfmi(const double *energy, int chains, int n, double *out);
+typedef struct { int total_divergences, total_treedepth_hits; double min_accept; } BayesDivReport;
+void bayes_divergence_report(const BayesNutsResult *r, BayesDivReport *out);
+
+/* ---------- Phase 6: SBC harness (sbc.c) ---------- */
+typedef void (*BayesSbcPrior)(double *theta, int dim, BayesRng *rng, void *ctx);
+typedef void *(*BayesSbcSimulate)(const double *theta, int dim, BayesRng *rng, void *ctx);
+typedef int (*BayesSbcFit)(void *data, int dim, int S, BayesRng *rng,
+                           double *draws_out /* S x dim */, void *ctx);
+typedef struct { double chi2; int df, reps, bins; double *rank_frac; } BayesSbcResult;
+void bayes_sbc_result_free(BayesSbcResult *r);
+/* Rank of true theta among S posterior draws, per dimension pooled.
+ * chi2 vs uniform over bins; large chi2 => sampler/fit is wrong. */
+int bayes_sbc_run(int dim, int reps, int S, int bins, unsigned long long seed,
+                  BayesSbcPrior prior, BayesSbcSimulate simulate, BayesSbcFit fit,
+                  void *ctx, BayesSbcResult *out);
