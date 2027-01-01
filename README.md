@@ -6,8 +6,7 @@
 Seven dependency-free C libraries — Bayesian inference first, then
 ML, RL, quant finance, time series, survival analysis, plotting.
 Only `libm` + optional OpenMP. Python for glue, C for heavy compute.
-No parity claim vs Stan/scikit-learn/PyTorch; correctness evidence
-and limits are in each library's README and test suite.
+No parity claim vs Stan/scikit-learn/PyTorch.
 [Why C](docs/01-why-c.md).
 
 | Library | Scope | Python |
@@ -79,20 +78,10 @@ Windows route. Python bindings search `.dll`/`.so`/`.dylib`; an
 OpenMP build also needs `libgomp-1.dll` findable, or build
 `OPENMP=0` to drop the dependency.
 
-## Verification
-
-Each library is checked against known answers, not just run:
-gradients vs finite differences, exact/analytic solutions, SBC,
-measured interval coverage, parameter recovery, all seeds
-reported, failures documented. Details and limits are in each
-library's README and test suite.
-
-[Verification](docs/04-verification.md) ·
 [libbayes tour](docs/02-libbayes-tour.md) ·
 [libml tour](docs/03-libml-tour.md) · [Roadmap](ROADMAP.md)
 
-MIT license. Issues/PRs welcome: verified layers, documented
-failures, no parity claims, CI green.
+MIT license. Issues/PRs welcome.
 
 ---
 
@@ -100,5 +89,5 @@ failures, no parity claims, CI green.
 
 七個零依賴 C library（`libm`＋可選 OpenMP），Bayes 招牌：
 NUTS/SBC/PSIS-LOO、ML/GBM、RL、量化期權與回測、時間序列、
-生存分析、SVG 繪圖。Python 做膠水，C 做重運算；逐層用已知
-答案驗證，限制老實寫明，唔聲稱同 Stan/sklearn/PyTorch 平起平坐。
+生存分析、SVG 繪圖。Python 做膠水，C 做重運算；
+唔聲稱同 Stan/sklearn/PyTorch 平起平坐。
