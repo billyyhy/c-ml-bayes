@@ -1,7 +1,8 @@
 # librl
 
 Reinforcement learning in pure C (libm only). Phase 1: bandits,
-dynamic programming, tabular TD. Phase 2: deep RL (DQN, A2C, PPO).
+dynamic programming, tabular TD. Phase 2: deep RL (DQN, A2C, PPO). Phase 3: continuous control
+(DDPG, TD3, SAC).
 Part of the c-ml-bayes project.
 
 ## Modules
@@ -98,18 +99,70 @@ over 100 episodes; 3 seeds each, all reported)
   clipped surrogate and approx-KL unit-tested; random-policy
   CartPole return 21.0 matches the known ~22.
 
+## Continuous control (Phase 3)
+
+- **Environments** (`src/cenvs.c`): Pendulum (gym classic dynamics,
+  obs [cos, sin, theta_dot], torque [-2,2], random policy ~-1257
+  over 200 steps) and a damped discrete LQR double integrator
+  (A=[[.95,.1],[0,.95]], B=[[.005],[.1]], cost x'x+0.5u^2, u in
+  [-5,5], terminal safety bound |x_i|>10). `rl_lqr_optimal` solves
+  the discounted DARE by iteration, giving analytic ground truth:
+  K=[0.602, 1.304], optimal mean return -5.14 over 100 steps from
+  x~U[-1,1]^2 (zero policy -13.9). Trainers use normalized [-1,1]
+  actions internally; episode-cap truncation bootstraps.
+- **DDPG** (`src/ddpg.c`): deterministic actor, single critic,
+  soft target updates, OU or Gaussian exploration noise.
+- **TD3** (`src/td3.c`): twin critics with min target, delayed
+  policy updates, target policy smoothing.
+- **SAC** (`src/sac.c`): squashed-Gaussian actor with
+  reparameterization, twin Q, entropy temperature alpha fixed or
+  auto-tuned to target entropy (-act_dim default). Log-prob and
+  actor-gradient helpers are public for testing.
+
+```c
+RlCEnv env; rl_cenv_pendulum(&env);
+double scale[3]={1,1,8};
+RlSacConfig cfg={64,1e-3,1e-3,0.99,0.005,0.2,1,0,3e-4,
+                 50000,32,1000,1,15000,200,50,scale,0.1};
+RlRng rng; rl_rng_seed(&rng,400); RlTrainStats st;
+double eval = rl_sac_train(&env,&cfg,&rng,&st);
+```
+
+### Continuous-control verification (all seeds reported)
+
+- **SAC Pendulum 3/3 seeds** eval -153 / -137 / -146 (15k steps,
+  50 eval episodes; random -1257). Auto-alpha shrinks 0.2 -> ~0.01,
+  final entropy -0.7..-1.0 vs target -1.
+- **TD3 Pendulum** eval -170, **DDPG Pendulum** eval -142
+  (1 seed each, 15k steps).
+- **SAC LQR 2 seeds** eval -5.32 / -5.26 vs analytic optimum
+  -5.14: cost within 4% of optimal (12k steps, 200 eval episodes).
+- **TD3 LQR** -7.8, **DDPG LQR** -8.7 (1 seed each; zero policy
+  -13.9, optimum -5.14) — both stabilize, neither matches SAC here.
+- SAC actor gradient and deterministic-actor gradient vs finite
+  differences (max err <1e-6); squashed-Gaussian log-prob vs
+  closed form; DARE K vs known solution; fixed-alpha SAC leaves
+  alpha exactly unchanged.
+- Honest note: an undamped LQR variant (A diag 1.0, R=0.1,
+  u in [-10,10]) defeated all three algorithms (best eval ~-22 vs
+  optimum -9.1, some runs diverged) — unbounded quadratic cost plus
+  bootstrapping is genuinely hard for these methods at this scale.
+  The shipped damped LQR is the verified configuration.
+
 ## Roadmap
 
-- Phase 3: continuous control (DDPG/TD3/SAC-style), model-based
-  methods, offline RL evaluation.
+- Model-based methods, offline RL evaluation, prioritized replay.
 
 ## Limitations (honest)
 
 Tabular methods scale as |S|x|A| memory; sample efficiency is poor
-by construction. Deep RL here is discrete-action only (continuous
-control is Phase 3), single-environment (no parallel/vectorized
-rollouts, so PPO/A2C sample throughput is limited), and seed
-variance is real — see DQN numbers above. MLP is fixed 2-hidden-layer
+by construction. Single-environment throughout (no parallel/
+vectorized rollouts, so sample throughput is limited), and seed
+variance is real — see DQN numbers above. Continuous control is
+hyperparameter-sensitive (reward scale and obs scale matter a lot;
+the configs in tests/test_cont.c are the verified ones) and
+sample-inefficient by modern standards (no n-step returns,
+prioritized replay, or update-to-data ratio >1). MLP is fixed 2-hidden-layer
 ReLU; no CNN/attention encoders. Truncation at episode cap is treated
 as terminal in A2C/PPO GAE (slight bias at cap). Thompson sampling
 assumes Bernoulli rewards. No prioritized replay, dueling heads, or

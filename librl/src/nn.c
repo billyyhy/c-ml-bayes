@@ -57,11 +57,15 @@ void rl_net_forward1(RlNet *net,const double *x,double *out){
 }
 static void layer_bwd(const double *X,int n,int in,const double *W,int out,
                       const double *dY,double *gW,double *gb,double *dX){
+    if(gb) for(int i=0;i<n;i++) for(int j=0;j<out;j++) gb[j]+=dY[i*out+j];
     for(int i=0;i<n;i++){
         if(dX) for(int k=0;k<in;k++) dX[i*in+k]=0;
-        for(int j=0;j<out;j++){ double d=dY[i*out+j]; gb[j]+=d;
-            for(int k=0;k<in;k++){ gW[k*out+j]+=X[i*in+k]*d;
-                if(dX) dX[i*in+k]+=d*W[k*out+j]; } } }
+        for(int k=0;k<in;k++){ double x=X[i*in+k]; const double *w=W+k*out;
+            double *gw=gW?gW+k*out:NULL; double dx=0;
+            for(int j=0;j<out;j++){ double d=dY[i*out+j];
+                if(gw) gw[j]+=x*d;
+                dx+=d*w[j]; }
+            if(dX) dX[i*in+k]=dx; } }
 }
 void rl_net_backward(RlNet *net,const double *X,RlNetCache *c,const double *dOut){
     int n=c->n,nh=net->nh;
@@ -71,6 +75,17 @@ void rl_net_backward(RlNet *net,const double *X,RlNetCache *c,const double *dOut
     layer_bwd(c->h1,n,nh,net->W2,nh,dh2,net->gW2,net->gb2,dh1);
     for(int i=0;i<n*nh;i++) if(c->h1[i]<=0) dh1[i]=0;
     layer_bwd(X,n,net->nin,net->W1,nh,dh1,net->gW1,net->gb1,NULL);
+    free(dh2);free(dh1);
+}
+void rl_net_input_grad(RlNet *net,const double *X,RlNetCache *c,
+                       const double *dOut,double *dX){
+    int n=c->n,nh=net->nh;
+    double *dh2=zalloc((size_t)n*nh),*dh1=zalloc((size_t)n*nh);
+    layer_bwd(c->h2,n,nh,net->W3,net->nout,dOut,NULL,NULL,dh2);
+    for(int i=0;i<n*nh;i++) if(c->h2[i]<=0) dh2[i]=0;
+    layer_bwd(c->h1,n,nh,net->W2,nh,dh2,NULL,NULL,dh1);
+    for(int i=0;i<n*nh;i++) if(c->h1[i]<=0) dh1[i]=0;
+    layer_bwd(X,n,net->nin,net->W1,nh,dh1,NULL,NULL,dX);
     free(dh2);free(dh1);
 }
 static void each_param(RlNet *net,double ***arr,int **sizes,int *cnt){

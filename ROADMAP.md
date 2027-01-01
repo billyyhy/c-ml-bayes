@@ -13,8 +13,9 @@ is called done. No parity claims with scikit-learn / PyTorch / Stan.
   metrics, next-bar backtest with costs/slippage, mean-variance
   (shrinkage covariance) and risk parity. Python binding pending.
 - **librl** — bandits, MDP dynamic programming, tabular TD,
-  DQN/A2C/PPO (PPO solves CartPole 3/3 seeds; DQN 1/3, documented).
-  Phase 3 (continuous control DDPG/TD3/SAC) planned.
+  DQN/A2C/PPO (PPO solves CartPole 3/3 seeds; DQN 1/3, documented),
+  DDPG/TD3/SAC continuous control (SAC within ~3% of analytic LQR
+  optimum; Pendulum solved 3/3 seeds).
 - **libml** — tensor autodiff, NN/conv/attention/embedding/norms,
   classical ML, CART/random forest/gradient boosting, CV/metrics,
   scikit-learn-style Python binding.

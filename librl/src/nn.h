@@ -23,6 +23,9 @@ void rl_net_cache_free(RlNetCache *c);
    X is the same input batch passed to forward. */
 void rl_net_backward(RlNet *net,const double *X,RlNetCache *c,const double *dOut);
 void rl_net_zero_grad(RlNet *net);
+/* Gradient wrt input only (no param grads touched): dX[n][nin]. */
+void rl_net_input_grad(RlNet *net,const double *X,RlNetCache *c,
+                       const double *dOut,double *dX);
 double rl_net_grad_norm(RlNet *net);
 void rl_net_adam_step(RlNet *net,double lr,double max_grad_norm); /* clip if >0 */
 /* Single-obs forward convenience (no cache kept). */

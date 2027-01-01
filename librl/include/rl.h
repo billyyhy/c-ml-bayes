@@ -117,6 +117,7 @@ typedef struct {
     double train_last;       /* mean return, last 10 finished episodes */
     int episodes; long steps;
     double approx_kl, clip_frac; /* PPO final update; 0 otherwise */
+    double alpha, entropy;       /* SAC final; 0 otherwise */
 } RlTrainStats;
 
 typedef struct {
@@ -149,6 +150,76 @@ typedef struct {
     const double *obs_scale;
 } RlPpoConfig;
 double rl_ppo_train(RlEnv *env,const RlPpoConfig *cfg,RlRng *rng,RlTrainStats *stats);
+
+/* ---------- Continuous control (Phase 3) ---------- */
+/* Continuous-action env: action vector in [-act_limit[i], act_limit[i]].
+   Trainers work in normalized [-1,1] action space internally. */
+typedef struct RlCEnv {
+    int obs_dim, act_dim;
+    double *act_limit;   /* per-dim symmetric limit, owned by env */
+    void *ctx;
+    void (*reset)(struct RlCEnv *env, RlRng *rng, double *obs);
+    double (*step)(struct RlCEnv *env, const double *action, RlRng *rng,
+                   double *obs, int *done);
+    void (*destroy)(struct RlCEnv *env);
+} RlCEnv;
+
+/* Pendulum (gym classic): obs [cos th, sin th, th_dot], torque in
+   [-2,2], reward -(th^2 + 0.1 th_dot^2 + 0.001 u^2), th normalized.
+   Never terminal; trainers cap episodes (200 steps classic).
+   Random policy ~ -1200 over 200 steps. */
+int rl_cenv_pendulum(RlCEnv *env);
+/* Discrete LQR double integrator: x' = A x + B u, dt=0.1,
+   A=[[.95,.1],[0,.95]] (damped), B=[[.005],[.1]], reward -(x'x + 0.5 u^2),
+   u in [-5,5], reset x ~ U[-1,1]^2. Terminal if |x_i|>10
+   (safety bound; optimal policy never reaches it). */
+int rl_cenv_lqr(RlCEnv *env);
+/* Discounted DARE solution for the LQR above: optimal u = -K x,
+   value = -x' P x. K[2], P[4] row-major. Iterates to convergence.
+   Returns iterations or -1. */
+int rl_lqr_optimal(double gamma, double *K, double *P);
+/* Squashed-Gaussian (SAC) log-prob: pre = mean + exp(log_std)*eps,
+   action = tanh(pre) (normalized). Fills action_out if non-NULL. */
+double rl_squashed_gaussian_logprob(const double *mean,const double *log_std,
+                                    const double *eps,int dim,double *action_out);
+/* SAC actor-loss gradient row: L = alpha*logp - Q(action), eps fixed.
+   dQ_dact = dQ/d(action). Fills dmean/dlogstd (dim each). */
+void rl_sac_actor_grad_row(const double *mean,const double *log_std,
+                           const double *eps,double alpha,const double *dQ_dact,
+                           int dim,double *dmean,double *dlogstd);
+
+typedef struct {
+    int hidden; double lr_actor, lr_critic, gamma, tau;
+    double noise_sigma;      /* exploration noise, normalized action space */
+    double ou_theta;         /* >0: Ornstein-Uhlenbeck; 0: Gaussian noise */
+    int buffer_size, batch, warmup, train_every;
+    long total_steps; int max_ep_steps, eval_episodes;
+    const double *obs_scale; double reward_scale; /* 0 => 1 */
+} RlDdpgConfig;
+double rl_ddpg_train(RlCEnv *env,const RlDdpgConfig *cfg,RlRng *rng,RlTrainStats *stats);
+
+typedef struct {
+    int hidden; double lr_actor, lr_critic, gamma, tau;
+    double noise_sigma;                  /* exploration (Gaussian) */
+    double target_noise, noise_clip;     /* target policy smoothing */
+    int policy_delay;                    /* actor update every N critic updates */
+    int buffer_size, batch, warmup, train_every;
+    long total_steps; int max_ep_steps, eval_episodes;
+    const double *obs_scale; double reward_scale;
+} RlTd3Config;
+double rl_td3_train(RlCEnv *env,const RlTd3Config *cfg,RlRng *rng,RlTrainStats *stats);
+
+typedef struct {
+    int hidden; double lr_actor, lr_critic, gamma, tau;
+    double alpha_init;       /* entropy temperature */
+    int auto_alpha;          /* tune alpha to target_entropy */
+    double target_entropy;   /* 0 => -act_dim (standard heuristic) */
+    double lr_alpha;
+    int buffer_size, batch, warmup, train_every;
+    long total_steps; int max_ep_steps, eval_episodes;
+    const double *obs_scale; double reward_scale;
+} RlSacConfig;
+double rl_sac_train(RlCEnv *env,const RlSacConfig *cfg,RlRng *rng,RlTrainStats *stats);
 
 #ifdef __cplusplus
 }
