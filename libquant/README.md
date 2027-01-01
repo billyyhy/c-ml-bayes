@@ -49,6 +49,26 @@ models, not a production trading system; no broker connection.
   strategy callback at rebalance closes, execution at next bar open,
   costs/slippage, cash accounting, turnover (gross convention),
   optional weight/position history.
+- **Batch entry points** (`src/backtest_batch.c`, `src/options_batch.c`):
+  whole-operation calls with no per-bar/per-strike boundary crossing —
+  the fix for callback/ctypes overhead dominating from Python.
+  `quant_backtest_multi_weights` takes a precomputed
+  `n_bars × n_assets` target-weights matrix (row i decided at close i,
+  executes open i+1; `rebalance_every=k>0` uses rows 0,k,2k,…, `k<=0`
+  uses every all-finite row and skips NaN rows), with a closes-only
+  variant that builds bars in C, and
+  `quant_backtest_multi_builtin_closes` runs equal-weight / momentum
+  (lookback return, top-k or all-positive) / mean-reversion (lookback
+  z-score, lowest first) entirely in C, no lookahead.  All reuse the
+  callback engine, so execution/cost/turnover semantics are identical
+  (tests check bitwise equality).  `quant_bs_batch_strikes` /
+  `quant_bs_batch_arrays` price n options per call; `options_batch.c`
+  alone is compiled `-ffast-math -fno-math-errno` (Makefile rule,
+  applied even under a CFLAGS override) so loops vectorize onto
+  libmvec `log`/`erfc` — results agree with the scalar pricers to
+  ~1e-13 but are not IEEE-exact, and NaN/Inf inputs are unspecified
+  (T≤0 intrinsic and σ≤0 discounted-intrinsic boundaries are handled
+  explicitly; the scalar functions remain the IEEE referee).
 - **Multi-asset backtest v2** (`src/backtest_multi2.c`,
   `quant_backtest_multi2`): corporate actions on raw prices (split
   position adjustment, dividend cash at ex-date open — shorts pay,
@@ -95,7 +115,11 @@ models, not a production trading system; no broker connection.
   options, metrics, covariance/mean-variance/risk parity,
   single- and multi-asset backtest (v1 and v2, incl. corporate
   actions/constraints/execution kwargs) with Python strategy callbacks
-  (history is truncated at bar i, so lookahead is impossible),
+  (history is truncated at bar i, so lookahead is impossible), batch
+  paths `bs_call_batch` (strike array in, ndarray out),
+  `backtest_multi_weights` (weights matrix, closes or bars) and
+  `backtest_multi_builtin` (equal/momentum/mean_reversion) returning
+  the same result dict with no per-bar callback,
   `param_sweep`, `walk_forward`, `deflated_sharpe`, Fourier
   pricing (`fourier_model` + `cos_price`/`cos_greeks`/
   `carr_madan_curve`/`carr_madan_price`/`lewis_price`/`cf_log_return`),
@@ -141,7 +165,13 @@ at 10% participation), half-spread execution price, vol targeting
 realising 8.00% against an 8% target on alternating +/-1% bars,
 walk-forward future-mutation invariance (first fold bitwise unchanged
 when later bars are replaced), DSR decreasing in trial count,
-tearsheet SVG structure (panels/heatmap/labels). Fourier: CF anchors
+tearsheet SVG structure (panels/heatmap/labels). Batch: BS batch vs
+scalar max diff 5.7e-14 (strikes, call+put, 5 parameter sets × 10001
+strikes) and 8.5e-14 (per-element arrays incl. T≤0/σ≤0 boundaries),
+weights-matrix and built-in-equal backtests bitwise identical to the
+callback engine, NaN-row sparse schedule bitwise identical to the
+equivalent fixed schedule, momentum/mean-reversion selection on
+constructed trends, future-mutation no-lookahead for all built-ins. Fourier: CF anchors
 phi(0)=1 and phi(-i)=exp((r-q)T) for all four models, COS vs analytic
 Black-Scholes worst error 4e-14 over five strikes (N=256; convergence
 5e-2 at N=16 to 7e-15 at N=64), Carr-Madan vs Black-Scholes 2e-7 at
@@ -197,4 +227,14 @@ bias, which is documented per function.
   COS accuracy depends on the truncation range (L) and term count
   for very short maturities / extreme parameters; check by doubling
   N and varying L. Lewis quadrature truncates at u_max (default 200).
+- Batch BS fast-math: not IEEE-exact (~1e-13 vs scalar at S~100,
+  absolute error scales with S), NaN/Inf inputs unspecified; validate
+  inputs or use the scalar pricers when exactness matters.  Built-in
+  strategies are deliberately simple (equal-weight selection, no
+  volatility scaling, no transaction-cost-aware ranking); decisions
+  without enough lookback history are skipped, so the first trade can
+  be later than the first scheduled rebalance.  From Python, batch
+  backtest time is dominated by materialising the trades list of
+  dicts (raw C is ~0.22 ms for 5000×10 monthly equal-weight vs ~1.0 ms
+  end-to-end with 2390 trades on the benchmark VM).
 - Research tool: backtest results are not live-trading evidence.

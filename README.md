@@ -91,8 +91,11 @@ method notes, conventions, verification numbers, and limits.
 
 ### libbayes — Bayesian inference (flagship)
 
-Define a log-posterior (autodiff tape, analytic C, or Python
-callback), sample or approximate it, then check the fit. Inference:
+Define a log-posterior (autodiff tape, analytic C, Python
+callback, or a built-in batch model — logistic/linear/Poisson GLM,
+hierarchical logistic — with data passed once and logpost+gradient
+entirely in C, avoiding per-leapfrog callback overhead), sample or
+approximate it, then check the fit. Inference:
 NUTS (dual averaging, diagonal **or dense** mass), HMC, adaptive MH,
 slice, Gibbs, ADVI (mean-field + full-rank), Laplace, **simplified**
 Pathfinder (not Stan's). Building blocks: scalar autodiff,
@@ -169,7 +172,11 @@ slippage, full accounting), v2 engine with corporate actions
 (split/dividend/delist), short borrow + margin/cash interest,
 weight/gross/net/leverage/turnover caps, drawdown stop, vol
 targeting, partial fills, per-asset spread, parameter sweep,
-walk-forward with deflated Sharpe, libplot tearsheet;
+walk-forward with deflated Sharpe, libplot tearsheet; batch entry
+points (precomputed target-weights matrix or built-in
+equal-weight/momentum/mean-reversion strategies run wholly in C,
+and vectorized Black-Scholes batch pricing) so Python callers pay
+one boundary crossing per run, not per bar/strike;
 mean-variance and risk parity; algo
 core mathematics — TWAP/VWAP/POV, Almgren-Chriss optimal execution,
 square-root impact, order-book analytics (microprice/OFI),

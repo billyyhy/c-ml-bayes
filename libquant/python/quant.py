@@ -10,6 +10,9 @@ Quick start:
     quant.sharpe(daily_returns)                          # rf=0, 252/yr
     res = quant.backtest(bars, lambda i, hist, cash, pos: 10.0)
     res = quant.backtest_multi(bars3d, lambda i, hist, cash, pos, eq: [0.5, 0.5])
+    prices = quant.bs_call_batch(strikes, 100, 1.0, sigma=0.2, r=0.03)
+    res = quant.backtest_multi_weights(closes, weights, rebalance_every=21)
+    res = quant.backtest_multi_builtin(closes, "momentum", lookback=63, top_k=3)
 """
 import ctypes
 import os
@@ -115,6 +118,27 @@ if _HAS_MULTI:
     _lib.quant_backtest_multi_free.argtypes = [ctypes.POINTER(_MultiResult)]
     _lib.quant_backtest_multi_free.restype = None
 
+_HAS_BATCH = hasattr(_lib, "quant_bs_batch_strikes") and hasattr(
+    _lib, "quant_backtest_multi_weights")
+if _HAS_BATCH:
+    _lib.quant_bs_batch_strikes.argtypes = [_dp, _i] + [_d] * 5 + [_i, _dp]
+    _lib.quant_bs_batch_strikes.restype = None
+    _lib.quant_bs_batch_arrays.argtypes = [_dp] * 6 + [
+        ctypes.POINTER(_i), _dp, _i]
+    _lib.quant_bs_batch_arrays.restype = None
+    _lib.quant_backtest_multi_weights.argtypes = [
+        ctypes.POINTER(_Bar), _i, _i, ctypes.POINTER(_MultiConfig), _dp,
+        ctypes.POINTER(_MultiResult)]
+    _lib.quant_backtest_multi_weights.restype = _i
+    _lib.quant_backtest_multi_weights_closes.argtypes = [
+        _dp, _i, _i, ctypes.POINTER(_MultiConfig), _dp,
+        ctypes.POINTER(_MultiResult)]
+    _lib.quant_backtest_multi_weights_closes.restype = _i
+    _lib.quant_backtest_multi_builtin_closes.argtypes = [
+        _dp, _i, _i, ctypes.POINTER(_MultiConfig), _i, _i, _i,
+        ctypes.POINTER(_MultiResult)]
+    _lib.quant_backtest_multi_builtin_closes.restype = _i
+
 
 def _arr(x):
     """Contiguous float64 1-D numpy array (copy if needed)."""
@@ -136,6 +160,23 @@ def bs_call(S, K, T, sigma, r=0.0, q=0.0):
 
 def bs_put(S, K, T, sigma, r=0.0, q=0.0):
     return _lib.quant_bs_put(S, K, T, r, q, sigma)
+
+
+def bs_call_batch(K, S, T, sigma, r=0.0, q=0.0, is_call=True):
+    """Black-Scholes prices for an array of strikes K (scalar S, T, sigma,
+    r, q) in one C call; returns a float64 ndarray shaped like K.
+    Vectorized fast-math loop: agrees with bs_call/bs_put to ~1e-13
+    (not bit-exact); T<=0 intrinsic, sigma<=0 discounted intrinsic.
+    NaN/Inf inputs are unspecified -- validate first."""
+    if not _HAS_BATCH:
+        raise RuntimeError("libquant.so lacks batch API; rebuild libquant")
+    k = np.ascontiguousarray(np.asarray(K, dtype=np.float64))
+    out = np.empty(k.shape, dtype=np.float64)
+    if k.size:
+        _lib.quant_bs_batch_strikes(
+            _ptr(k.ravel()), k.size, float(S), float(T), float(r),
+            float(q), float(sigma), int(is_call), _ptr(out.ravel()))
+    return out
 
 
 def bs_greeks(S, K, T, sigma, r=0.0, q=0.0, is_call=True):
@@ -347,26 +388,142 @@ def backtest_multi(bars, strategy, initial_cash=100_000.0, cost_bps=0.0,
         raise ValueError(f"quant_backtest_multi failed (rc={rc}: "
                          "-1 invalid, -2 alloc, -3 non-finite weights)")
     try:
-        def _copy(ptr, shape):
-            return None if not ptr else np.ctypeslib.as_array(
-                ptr, shape=shape).copy()
-        return {
-            "equity": _copy(res.equity, (n_bars,)),
-            "cash": _copy(res.cash_hist, (n_bars,)),
-            "weights": _copy(res.weights_hist, (n_bars, n_assets)),
-            "positions": _copy(res.positions_hist, (n_bars, n_assets)),
-            "trades": [{"bar": res.trades[t].bar, "asset": res.trades[t].asset,
-                        "price": res.trades[t].price, "qty": res.trades[t].qty,
-                        "cost": res.trades[t].cost}
-                       for t in range(res.n_trades)],
-            "n_rebalances": res.n_rebalances,
-            "total_costs": res.total_costs,
-            "total_traded_notional": res.total_traded_notional,
-            "total_turnover": res.total_turnover,
-            "avg_turnover": res.avg_turnover,
-            "final_cash": res.final_cash,
-            "final_positions": _copy(res.final_positions, (n_assets,)),
-        }
+        return _multi_result_dict(res, n_bars, n_assets)
+    finally:
+        _lib.quant_backtest_multi_free(ctypes.byref(res))
+
+
+# Structured view of QuantMultiTrade for bulk conversion: per-field
+# ctypes access (5 per trade) otherwise dominates batch backtests.
+_TRADE_DTYPE = np.dtype([("bar", "<i4"), ("asset", "<i4"),
+                         ("price", "<f8"), ("qty", "<f8"), ("cost", "<f8")])
+_TRADE_DTYPE_OK = (
+    _TRADE_DTYPE.itemsize == ctypes.sizeof(_MultiTrade) and all(
+        _TRADE_DTYPE.fields[f][1] == getattr(_MultiTrade, f).offset
+        for f in _TRADE_DTYPE.names))
+
+
+def _trades_list(res):
+    n = res.n_trades
+    if n == 0:
+        return []
+    if not _TRADE_DTYPE_OK:  # exotic platform layout: slow but correct
+        return [{"bar": res.trades[t].bar, "asset": res.trades[t].asset,
+                 "price": res.trades[t].price, "qty": res.trades[t].qty,
+                 "cost": res.trades[t].cost} for t in range(n)]
+    addr = ctypes.cast(res.trades, ctypes.c_void_p).value
+    buf = (ctypes.c_char * (n * _TRADE_DTYPE.itemsize)).from_address(addr)
+    arr = np.frombuffer(buf, dtype=_TRADE_DTYPE)
+    cols = [arr[f].tolist() for f in _TRADE_DTYPE.names]
+    return [{"bar": b, "asset": a, "price": p, "qty": qq, "cost": c}
+            for b, a, p, qq, c in zip(*cols)]
+
+
+def _multi_result_dict(res, n_bars, n_assets):
+    def _copy(ptr, shape):
+        return None if not ptr else np.ctypeslib.as_array(
+            ptr, shape=shape).copy()
+    return {
+        "equity": _copy(res.equity, (n_bars,)),
+        "cash": _copy(res.cash_hist, (n_bars,)),
+        "weights": _copy(res.weights_hist, (n_bars, n_assets)),
+        "positions": _copy(res.positions_hist, (n_bars, n_assets)),
+        "trades": _trades_list(res),
+        "n_rebalances": res.n_rebalances,
+        "total_costs": res.total_costs,
+        "total_traded_notional": res.total_traded_notional,
+        "total_turnover": res.total_turnover,
+        "avg_turnover": res.avg_turnover,
+        "final_cash": res.final_cash,
+        "final_positions": _copy(res.final_positions, (n_assets,)),
+    }
+
+
+def _check_batch():
+    if not _HAS_BATCH:
+        raise RuntimeError("libquant.so lacks batch API; rebuild libquant")
+
+
+def backtest_multi_weights(bars_or_closes, weights, initial_cash=100_000.0,
+                           cost_bps=0.0, slippage_bps=0.0,
+                           rebalance_every=1, record_weights=False):
+    """Batch multi-asset backtest from a precomputed weights matrix --
+    no per-bar Python callback.  bars_or_closes: (n_bars, n_assets)
+    closes (open=high=low=close, built in C) or (n_bars, n_assets, 5)
+    OHLCV bars.  weights: (n_bars, n_assets) target weights; row i is
+    decided at close i, executes at open i+1.
+    rebalance_every=k>0 uses only rows 0, k, 2k, ... (other rows ignored,
+    may be NaN); rebalance_every<=0 uses every all-finite row and skips
+    rows containing NaN/Inf (sparse-signal convention).
+    Returns the same dict as backtest_multi."""
+    _check_batch()
+    a = np.asarray(bars_or_closes, dtype=np.float64)
+    w = np.ascontiguousarray(np.asarray(weights, dtype=np.float64))
+    if a.ndim not in (2, 3) or (a.ndim == 3 and a.shape[2] != 5):
+        raise ValueError("bars_or_closes must be (n_bars,n_assets) closes "
+                         "or (n_bars,n_assets,5) bars")
+    n_bars, n_assets = a.shape[0], a.shape[1]
+    if w.shape != (n_bars, n_assets):
+        raise ValueError(f"weights shape {w.shape} != "
+                         f"({n_bars}, {n_assets})")
+    a = np.ascontiguousarray(a)
+    cfg = _MultiConfig(initial_cash, cost_bps, slippage_bps,
+                       int(rebalance_every), int(bool(record_weights)))
+    res = _MultiResult()
+    if a.ndim == 2:
+        rc = _lib.quant_backtest_multi_weights_closes(
+            _ptr(a), n_bars, n_assets, ctypes.byref(cfg), _ptr(w),
+            ctypes.byref(res))
+    else:
+        rc = _lib.quant_backtest_multi_weights(
+            a.ctypes.data_as(ctypes.POINTER(_Bar)), n_bars, n_assets,
+            ctypes.byref(cfg), _ptr(w), ctypes.byref(res))
+    if rc != 0:
+        raise ValueError(f"quant_backtest_multi_weights failed (rc={rc}: "
+                         "-1 invalid, -2 alloc, -3 non-finite weights)")
+    try:
+        return _multi_result_dict(res, n_bars, n_assets)
+    finally:
+        _lib.quant_backtest_multi_free(ctypes.byref(res))
+
+
+_BUILTIN_KINDS = {"equal": 0, "momentum": 1, "mean_reversion": 2}
+
+
+def backtest_multi_builtin(closes, strategy="equal", lookback=63, top_k=0,
+                           initial_cash=100_000.0, cost_bps=0.0,
+                           slippage_bps=0.0, rebalance_every=1,
+                           record_weights=False):
+    """Batch multi-asset backtest with a C built-in strategy on closes
+    (n_bars, n_assets); no Python callback, no lookahead (decision at
+    close i uses closes[:i+1], executes at i+1).
+    strategy: 'equal' (1/n each), 'momentum' (lookback-bar return,
+    highest first) or 'mean_reversion' (z-score within last lookback
+    closes, lowest first).  top_k>0: top min(top_k,n) equal-weighted,
+    fully invested; top_k<=0: all passing the sign filter (momentum
+    return>0 / mean-reversion z<0) equal-weighted, none passing = cash.
+    Decisions without enough history (momentum i<lookback,
+    mean_reversion i<lookback-1) are skipped.  rebalance_every<=0
+    decides every bar.  Returns the same dict as backtest_multi."""
+    _check_batch()
+    if strategy not in _BUILTIN_KINDS:
+        raise ValueError(f"strategy must be one of {sorted(_BUILTIN_KINDS)}")
+    a = np.ascontiguousarray(np.asarray(closes, dtype=np.float64))
+    if a.ndim != 2:
+        raise ValueError("closes must be (n_bars, n_assets)")
+    n_bars, n_assets = a.shape
+    cfg = _MultiConfig(initial_cash, cost_bps, slippage_bps,
+                       int(rebalance_every), int(bool(record_weights)))
+    res = _MultiResult()
+    rc = _lib.quant_backtest_multi_builtin_closes(
+        _ptr(a), n_bars, n_assets, ctypes.byref(cfg),
+        _BUILTIN_KINDS[strategy], int(lookback), int(top_k),
+        ctypes.byref(res))
+    if rc != 0:
+        raise ValueError(f"quant_backtest_multi_builtin_closes failed "
+                         f"(rc={rc}: -1 invalid, -2 alloc)")
+    try:
+        return _multi_result_dict(res, n_bars, n_assets)
     finally:
         _lib.quant_backtest_multi_free(ctypes.byref(res))
 

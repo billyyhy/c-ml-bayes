@@ -219,3 +219,57 @@ void bayes_sbc_result_free(BayesSbcResult *r);
 int bayes_sbc_run(int dim, int reps, int S, int bins, unsigned long long seed,
                   BayesSbcPrior prior, BayesSbcSimulate simulate, BayesSbcFit fit,
                   void *ctx, BayesSbcResult *out);
+
+/* ---------- Batch models: full-C logpost (models_batch.c) ----------
+ * Data are copied ONCE into the model (X transposed to Xt[P][n] for the
+ * analytic families), so NUTS leapfrog steps never cross into Python.
+ * This is the fix for the callback-bound benchmark (NUTS via a Python
+ * logpost: 89.1s, ESS/s=10, vs hand-written numpy HMC 7.75s, ESS/s=35).
+ *
+ * theta layouts (X is n x P row-major as passed in; include an intercept
+ * column yourself if you want one):
+ *   LOGISTIC / POISSON : beta[P]
+ *   LINEAR             : [beta(P), log_sigma]; y ~ N(X beta, sigma^2)
+ *   NEGBIN             : [beta(P), log_phi]   (dispatch, see below)
+ *   ROBUST_T           : [beta(P), log_sigma], nu=4 (dispatch)
+ *   HIER_LOGISTIC      : [mu_a, log_tau, z[G], beta[P]] (dispatch)
+ * Priors: beta ~ N(0, prior_sd^2) for LOGISTIC/POISSON/LINEAR
+ * (prior_sd <= 0 selects the default 2.5, i.e. variance 6.25, matching
+ * models2.c); LINEAR log_sigma ~ N(0, 2^2).
+ * NEGBIN / ROBUST_T / HIER_LOGISTIC dispatch to the existing logposts
+ * (bayes_glm_negbin_logpost / bayes_robust_t_logpost /
+ * bayes_hier_logistic_logpost) and keep THEIR priors (negbin beta sd 2.5,
+ * robust-t beta sd 5, hier beta sd 1, scale params sd 2); negbin/robust-t
+ * gradients are therefore central finite differences, hier is analytic.
+ * Passing a non-default prior_sd (>0 and != 2.5) for a dispatch family
+ * returns NULL rather than silently ignoring it.
+ * t_idx/G are used only by HIER_LOGISTIC (t_idx[i] in [0,G)); pass
+ * NULL/0 otherwise. Returns NULL on bad input or allocation failure.
+ * NOT thread-safe: eta/resid scratch lives in the model, so use one model
+ * per thread (bayes_nuts_sample_batch runs chains sequentially). */
+typedef enum {
+    BAYES_BATCH_LOGISTIC = 0,
+    BAYES_BATCH_POISSON,
+    BAYES_BATCH_LINEAR,
+    BAYES_BATCH_NEGBIN,
+    BAYES_BATCH_ROBUST_T,
+    BAYES_BATCH_HIER_LOGISTIC
+} BayesBatchFamily;
+typedef struct BayesBatchModel BayesBatchModel;
+BayesBatchModel *bayes_batch_model_new(BayesBatchFamily family,
+                                       const double *y, const double *X,
+                                       const int *t_idx,
+                                       int n, int P, int G,
+                                       double prior_sd);
+void bayes_batch_model_free(BayesBatchModel *m);
+int  bayes_batch_model_dim(const BayesBatchModel *m);
+/* BayesLogPost signature; ctx must be the BayesBatchModel*. */
+double bayes_batch_logpost(const double *theta, double *grad, void *ctx);
+/* NUTS on a batch model. cfg may be NULL (defaults: chains=4, warmup=1000,
+ * draws=1000, max_treedepth=10, target_accept=0.8, seed=2027, diagonal
+ * mass). If cfg is given it is copied and cfg.dim is IGNORED/overwritten
+ * with the model dim; max_treedepth <= 0 becomes 10. init is chains x dim
+ * or NULL. Returns 0 on success (bayes_nuts_sample's code otherwise). */
+int bayes_nuts_sample_batch(BayesBatchModel *model,
+                            const BayesNutsConfig *cfg, const double *init,
+                            BayesNutsResult *out);

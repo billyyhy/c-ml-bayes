@@ -89,5 +89,73 @@ check("py carr-madan price", abs(q.carr_madan_price(bs_m,100,100,1,r=0.03,q=0.01
 vg_m = q.fourier_model("vg", sigma=0.2, nu=0.2, theta=-0.1)
 check("py vg cos vs lewis", abs(q.cos_price(vg_m,100,100,1,r=0.03)-q.lewis_price(vg_m,100,100,1,r=0.03))<1e-8)
 
+# Batch API: BS strikes, weights matrix, built-in strategies (no callback)
+Ks = np.linspace(50, 150, 10001)
+batch_call = q.bs_call_batch(Ks, 100, 1.0, sigma=0.2, r=0.03, q=0.01)
+scalar_call = np.array([q.bs_call(100, k, 1.0, sigma=0.2, r=0.03, q=0.01) for k in Ks[::100]])
+check("py bs_call_batch vs scalar <1e-9",
+      isinstance(batch_call, np.ndarray) and batch_call.shape == Ks.shape
+      and np.max(np.abs(batch_call[::100] - scalar_call)) < 1e-9)
+batch_put = q.bs_call_batch(Ks, 100, 1.0, sigma=0.2, r=0.03, q=0.01, is_call=False)
+check("py bs_call_batch put parity",
+      np.max(np.abs(batch_call - batch_put
+                    - (100*np.exp(-0.01) - Ks*np.exp(-0.03)))) < 1e-9)
+check("py bs_call_batch T=0 intrinsic",
+      np.allclose(q.bs_call_batch(Ks, 100, 0.0, sigma=0.2),
+                  np.maximum(100 - Ks, 0)))
+rng_b = np.random.default_rng(11)
+closes_b = 100*np.cumprod(1 + rng_b.normal(0.0005, 0.01, (300, 4)), axis=0)
+w_b = np.tile(np.array([0.4, 0.3, 0.2, 0.1]), (300, 1))
+r_weights = q.backtest_multi_weights(closes_b, w_b, initial_cash=100000,
+                                     cost_bps=5, rebalance_every=21)
+r_cb = q.backtest_multi(closes_b, lambda i, h, c, p, e: w_b[i],
+                        initial_cash=100000, cost_bps=5, rebalance_every=21)
+check("py weights == callback equity",
+      np.array_equal(r_weights["equity"], r_cb["equity"])
+      and r_weights["n_rebalances"] == r_cb["n_rebalances"]
+      and r_weights["total_costs"] == r_cb["total_costs"])
+bars_b = np.stack([closes_b]*4 + [np.ones_like(closes_b)], axis=-1)
+r_bars = q.backtest_multi_weights(bars_b, w_b, initial_cash=100000,
+                                  cost_bps=5, rebalance_every=21)
+check("py weights bars == closes", np.array_equal(r_bars["equity"],
+                                                 r_weights["equity"]))
+w_sparse = np.full_like(w_b, np.nan); w_sparse[::21] = w_b[::21]
+r_sparse = q.backtest_multi_weights(closes_b, w_sparse, initial_cash=100000,
+                                    cost_bps=5, rebalance_every=0)
+check("py weights NaN rows skipped == k=21 schedule",
+      np.array_equal(r_sparse["equity"], r_weights["equity"])
+      and r_sparse["n_rebalances"] == r_weights["n_rebalances"])
+r_eq = q.backtest_multi_builtin(closes_b, strategy="equal",
+                                initial_cash=100000, cost_bps=5,
+                                rebalance_every=21)
+r_eq_w = q.backtest_multi_weights(closes_b, np.full_like(w_b, 0.25),
+                                  initial_cash=100000, cost_bps=5,
+                                  rebalance_every=21)
+check("py builtin equal == weights", np.array_equal(r_eq["equity"],
+                                                   r_eq_w["equity"]))
+trend = np.column_stack([100*1.01**np.arange(60), np.full(60, 100.0),
+                         100*0.99**np.arange(60)])
+r_mom = q.backtest_multi_builtin(trend, strategy="momentum", lookback=10,
+                                 top_k=1, initial_cash=100000,
+                                 rebalance_every=5)
+check("py builtin momentum picks uptrend",
+      r_mom["final_positions"][0] > 0 and r_mom["final_positions"][1] == 0
+      and r_mom["final_positions"][2] == 0)
+r_mr = q.backtest_multi_builtin(closes_b, strategy="mean_reversion",
+                                lookback=20, top_k=2, initial_cash=100000,
+                                rebalance_every=5, record_weights=True)
+check("py builtin mean_reversion runs",
+      len(r_mr["equity"]) == 300 and np.all(np.isfinite(r_mr["equity"])))
+try:
+    q.backtest_multi_builtin(closes_b, strategy="nope")
+    check("py builtin bad strategy raises", False)
+except ValueError:
+    check("py builtin bad strategy raises", True)
+try:
+    q.backtest_multi_weights(closes_b, w_b[:-1])
+    check("py weights shape mismatch raises", False)
+except ValueError:
+    check("py weights shape mismatch raises", True)
+
 print("ALL PYTHON PASS" if fails==0 else f"{fails} FAILURES")
 sys.exit(1 if fails else 0)

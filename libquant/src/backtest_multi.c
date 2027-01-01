@@ -1,4 +1,5 @@
 #include "quant_multi.h"
+#include "quant_multi_internal.h"
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
@@ -11,10 +12,10 @@ void quant_backtest_multi_free(QuantMultiResult *r){
   memset(r,0,sizeof(*r));
 }
 
-int quant_backtest_multi(const QuantBar *bars,int n_bars,int n_assets,
+int quant_backtest_multi_internal(const QuantBar *bars,int n_bars,int n_assets,
                          const QuantMultiConfig *cfg,
                          QuantMultiStrategy strat,void *ctx,
-                         QuantMultiResult *out){
+                         QuantMultiResult *out,int nan_row_skips){
   if(!out) return -1;
   memset(out,0,sizeof(*out));
   if(!bars||!cfg||!strat||n_bars<=0||n_assets<=0) return -1;
@@ -86,6 +87,9 @@ int quant_backtest_multi(const QuantBar *bars,int n_bars,int n_assets,
     }
     if(i<n_bars-1 && i%cfg->rebalance_every==0){
       strat(bars,i,n_assets,cash,pos,equity,ctx,pending);
+      int all_nan=1;
+      for(int j=0;j<n_assets;j++) if(!isnan(pending[j])) all_nan=0;
+      if(nan_row_skips&&all_nan) continue; /* batch skip: no rebalance */
       for(int j=0;j<n_assets;j++)
         if(!isfinite(pending[j])){ rc=-3; break; }
       if(rc) break;
@@ -103,4 +107,12 @@ int quant_backtest_multi(const QuantBar *bars,int n_bars,int n_assets,
     ? out->total_turnover/out->n_rebalances : 0.0;
   free(pos); free(pending);
   return 0;
+}
+
+int quant_backtest_multi(const QuantBar *bars,int n_bars,int n_assets,
+                         const QuantMultiConfig *cfg,
+                         QuantMultiStrategy strat,void *ctx,
+                         QuantMultiResult *out){
+  return quant_backtest_multi_internal(bars,n_bars,n_assets,cfg,strat,ctx,
+                                       out,0);
 }

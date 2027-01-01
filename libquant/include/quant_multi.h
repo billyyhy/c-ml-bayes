@@ -80,6 +80,74 @@ int quant_backtest_multi(const QuantBar *bars, int n_bars, int n_assets,
                          QuantMultiResult *out);
 void quant_backtest_multi_free(QuantMultiResult *r);
 
+/* ================= batch entry points (no per-bar callback) =============
+   Same engine, execution, cost/slippage and turnover semantics as
+   quant_backtest_multi; the strategy is supplied as data or chosen from
+   built-ins, so a whole backtest crosses the C boundary once.  This is
+   the fast path from Python (per-bar callbacks dominate otherwise).
+   Return codes match quant_backtest_multi: 0 ok, -1 invalid argument,
+   -2 allocation failure, -3 non-finite target weight at a rebalance.
+   On error *out is zeroed (nothing to free). */
+
+/* Precomputed target weights: weights is n_bars*n_assets row-major;
+   row i is decided at close of bar i and executes at open of bar i+1
+   (the last row therefore never executes).
+     cfg->rebalance_every = k > 0: only rows i = 0, k, 2k, ... are used;
+       other rows are ignored entirely (may contain NaN).  A used row
+       with any non-finite entry is an error (-3), as with a callback.
+     cfg->rebalance_every <= 0: every row i < n_bars-1 whose entries are
+       ALL finite is a rebalance decision; a row with any NaN/Inf entry
+       is skipped (no rebalance, positions/cash untouched, not counted
+       in n_rebalances).  This is the sparse-signal convention: fill
+       non-decision rows with NaN. */
+int quant_backtest_multi_weights(const QuantBar *bars, int n_bars,
+                                 int n_assets,
+                                 const QuantMultiConfig *cfg,
+                                 const double *weights,
+                                 QuantMultiResult *out);
+/* Closes-only variant: closes is n_bars*n_assets row-major; bars are
+   built internally with open=high=low=close, volume=0 (execution price
+   is then the next bar's close).  Saves callers building a 3-D bar
+   array.  Closes must be finite and > 0. */
+int quant_backtest_multi_weights_closes(const double *closes, int n_bars,
+                                        int n_assets,
+                                        const QuantMultiConfig *cfg,
+                                        const double *weights,
+                                        QuantMultiResult *out);
+
+/* Built-in strategies on closes (open=high=low=close as above), computed
+   entirely in C.  Decisions at close of bar i use closes up to and
+   including bar i only (no lookahead) and execute at bar i+1.
+   cfg->rebalance_every = k > 0 decides at i = 0, k, 2k, ...;
+   k <= 0 decides every bar.  A decision bar without enough history is
+   skipped (no rebalance, not counted), per strategy below.
+     EQUAL_WEIGHT: 1/n_assets in every asset.  lookback/top_k ignored.
+     MOMENTUM: score_j = close[i][j]/close[i-lookback][j] - 1
+       (lookback >= 1 required; bars i < lookback are skipped).
+     MEAN_REVERSION: z_j = (close[i][j] - mean_j)/std_j over the last
+       lookback closes including bar i, population std (lookback >= 2
+       required; bars i < lookback-1 are skipped; std_j = 0 -> z_j = 0).
+       Lowest z (most oversold vs its own window) ranks first.
+   Selection (momentum/mean-reversion), ties broken by lower asset index:
+     top_k > 0: the top min(top_k, n_assets) ranked assets, equal weight
+       1/min(top_k,n_assets) each, fully invested regardless of sign
+       (momentum may buy negative-score assets if all scores are < 0).
+     top_k <= 0: every asset passing the sign filter -- momentum score
+       > 0, mean-reversion z < 0 -- equal weight among those selected;
+       if none pass, target is all cash (weights 0), which IS an
+       executed rebalance (positions are sold), not a skip. */
+typedef enum {
+  QUANT_BUILTIN_EQUAL_WEIGHT = 0,
+  QUANT_BUILTIN_MOMENTUM = 1,
+  QUANT_BUILTIN_MEAN_REVERSION = 2
+} QuantBuiltinStrategy;
+int quant_backtest_multi_builtin_closes(const double *closes, int n_bars,
+                                        int n_assets,
+                                        const QuantMultiConfig *cfg,
+                                        QuantBuiltinStrategy kind,
+                                        int lookback, int top_k,
+                                        QuantMultiResult *out);
+
 /* ================= v2 engine =================
    Adds corporate actions, short borrow cost, margin/cash interest,
    constraints, richer execution model.  All limits 0 = off.

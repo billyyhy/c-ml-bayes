@@ -102,3 +102,44 @@ Repo 名 c-ml-bayes，Bayes 係招牌，呢期集中補齊推斷方法同模型�
 
 ## 用法
     make test
+
+## Batch models（2027-01-01）：全 C logpost，修 callback 輸項
+Benchmark 發現 NUTS 經 Python callback（logistic n=2000,P=11）89.1s、
+ESS/s=10，輸手寫 numpy HMC（7.75s、ESS/s=35）——邊界穿越食晒 C 優勢。
+新 `src/models_batch.c`：data 一次傳入 copy（X transpose 做 Xt[P][n]），
+logpost+gradient 全 C，Python 只入 data、出 draws。
+
+- C API：`bayes_batch_model_new(family,y,X,t_idx,n,P,G,prior_sd)` /
+  `bayes_batch_model_free` / `bayes_batch_model_dim` /
+  `bayes_batch_logpost`（BayesLogPost 簽名）/
+  `bayes_nuts_sample_batch(model,cfg,init,out)`（cfg.dim 忽略，由 model
+  決定；cfg=NULL 用預設 4 chains/1000/1000/target 0.8）。
+  Family：`BAYES_BATCH_LOGISTIC/POISSON/LINEAR/NEGBIN/ROBUST_T/HIER_LOGISTIC`。
+- Logistic/Poisson/linear analytic gradient，blocked Xt axpy/dot；
+  `models_batch.o` 單獨 `-ffast-math -fno-math-errno -fPIC` 編譯
+  （Makefile BATCH_CFLAGS，CI CFLAGS override 仍生效），exp/log 向量化
+  （libmvec AVX2/AVX-512）。Prior：beta ~ N(0,prior_sd^2)，預設 2.5
+  （var 6.25，同 models2.c）；linear theta=[beta,log_sigma]，
+  log_sigma ~ N(0,2^2)。
+- NegBin/robust-t/hier dispatch 現有 logpost（前兩者 numeric gradient，
+  prior 沿用現有：negbin beta sd 2.5、robust-t beta sd 5、hier beta
+  sd 1）；傳非預設 prior_sd 俾 dispatch family 會 fail（C 回 NULL、
+  Python raise），唔靜靜忽略。
+- Python：`bayes.nuts_sample_model(family,y,X,groups=None,prior_sd=2.5,
+  chains=4,warmup=1000,draws=1000,target_accept=0.8,seed=2027,
+  dense_mass=False,init=None)`，回傳同 `nuts_sample` 一樣 dict。
+- 精度（tests/test_batch.c）：batch vs scalar logpost+grad scaled
+  relative diff logistic 6.3e-16、Poisson 1.9e-15（容差 1e-9）；
+  linear grad vs finite diff 4.8e-11；dispatch 三家同現有 logpost
+  bitwise 相同；NUTS logistic/linear 參數回收 PASS。
+- 實測（同 benchmark 設定 n=2000,P=11,4 chains,warmup 500,draws 1000,
+  seed=3；VM 共享 CPU 時間浮動）：14.6–18.3s（多次量度，VM 越跑越慢）、min ESS=1379、
+  ESS/s≈75–95、accept 0.796、0 divergence、max R-hat 1.004。
+  對照 callback 版 89.1s/ESS/s=10、numpy HMC 7.75s/ESS/s=35：
+  ESS/s 反超約 2.1–2.7x（wall time 仍長過 HMC，因為 NUTS 出多約 5x ESS）。
+  dense_mass=True：12.7s、ESS/s≈91。單次 logpost eval ~21us
+  （scalar 版 ~160us），NUTS 時間由 eval 數（~120/iteration）主導。
+- 限制：model 非 thread-safe（scratch 喺 model 入面，一 thread 一個
+  model；chains 順序跑）；-ffast-math 只影響 models_batch.c，
+  NaN/Inf 輸入唔保證 IEEE 傳播；negbin/robust-t 仍係 numeric gradient，
+  dim 大時慢（同之前一樣）。

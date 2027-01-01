@@ -14,6 +14,38 @@ typedef struct { double delta, gamma, vega, theta, rho; } QuantGreeks;
 /* S spot, K strike, T years to expiry, r risk-free (cont.), q div yield, sigma vol */
 double quant_bs_call(double S,double K,double T,double r,double q,double sigma);
 double quant_bs_put (double S,double K,double T,double r,double q,double sigma);
+/* Batch Black-Scholes: one call prices n options (src/options_batch.c).
+   quant_bs_batch_strikes varies only the strike K[0..n-1] (S,T,r,q,sigma,
+   is_call scalar); quant_bs_batch_arrays takes per-element arrays
+   S,K,T,r,q,sigma (double[n]) and is_call (int[n], nonzero = call).
+   out[0..n-1] receives prices; out must not alias any input array.
+   NULL pointers or n<=0 are a no-op.
+   Boundary semantics match the scalar functions, with one deliberate
+   cleanup: T<=0 gives undiscounted intrinsic value (as scalar), and
+   sigma<=0 (with T>0) gives discounted intrinsic value
+   max(phi*(S*exp(-qT)-K*exp(-rT)),0), phi=+1 call / -1 put -- the
+   sigma->0+ limit.  The scalar functions instead divide by sigma, so
+   they return that limit only away from the forward strike and NaN
+   exactly at it (and nonsense for sigma<0); the batch versions define
+   the limit everywhere.
+   FAST-MATH TRADE-OFF: options_batch.c alone is compiled with
+   -ffast-math -fno-math-errno (see Makefile) so the loops auto-vectorize
+   onto libmvec log/erfc.  Results are therefore NOT IEEE-754 exact and
+   may differ from quant_bs_call/put by reassociation/approximation;
+   measured max |diff| vs scalar is ~1e-13 for S~100 (tests assert
+   <1e-9).  Finite positive S,K are assumed for the general case
+   (K=0 still yields the correct S*exp(-qT) call / 0 put limit);
+   NaN/Inf inputs (other than the T/sigma boundaries above, which are
+   handled explicitly) have UNSPECIFIED results under -ffinite-math-only
+   -- validate inputs first if they may be non-finite.  The scalar
+   functions keep full IEEE semantics and are the referee. */
+void quant_bs_batch_strikes(const double *K,int n,double S,double T,
+                            double r,double q,double sigma,int is_call,
+                            double *out);
+void quant_bs_batch_arrays(const double *S,const double *K,const double *T,
+                           const double *r,const double *q,
+                           const double *sigma,const int *is_call,
+                           double *out,int n);
 void quant_bs_greeks(double S,double K,double T,double r,double q,double sigma,int is_call,QuantGreeks *g);
 /* Implied vol. Returns 0 ok, -1 no solution (price outside arbitrage bounds). */
 int quant_implied_vol(double price,double S,double K,double T,double r,double q,int is_call,double *sigma_out);

@@ -211,3 +211,120 @@ def waic(loglik):
     _lib.bayes_waic(ll.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
                     S, n, ctypes.byref(res))
     return {"elpd_waic": res.elpd_waic, "p_waic": res.p_waic}
+
+# ---- Batch models: full-C logpost, data handed over once ----
+# Fixes the callback-bound path above (benchmark logistic n=2000,P=11:
+# NUTS via Python callback 89.1s ESS/s=10 vs numpy HMC 7.75s ESS/s=35).
+# theta layouts: logistic/poisson beta[P] (include your own intercept
+# column in X); linear/negbin/robust_t [beta(P), log_sigma/log_phi];
+# hier_logistic [mu_a, log_tau, z[G], beta[P]].
+# Priors: beta ~ N(0, prior_sd^2) for logistic/poisson/linear (default
+# 2.5, var 6.25 as in models2.c); linear log_sigma ~ N(0, 2^2).
+# negbin/robust_t/hier_logistic dispatch to the existing C logposts and
+# keep their priors (negbin beta sd 2.5, robust_t beta sd 5, hier beta
+# sd 1); negbin/robust_t gradients are finite-difference. Passing a
+# non-default prior_sd for those families raises instead of being
+# silently ignored.
+_BATCH_FAMILIES = {"logistic": 0, "poisson": 1, "linear": 2,
+                   "negbin": 3, "robust_t": 4, "hier_logistic": 5}
+_BATCH_DISPATCH = {"negbin", "robust_t", "hier_logistic"}
+
+_lib.bayes_batch_model_new.restype = ctypes.c_void_p
+_lib.bayes_batch_model_new.argtypes = [ctypes.c_int,
+                                       ctypes.POINTER(ctypes.c_double),
+                                       ctypes.POINTER(ctypes.c_double),
+                                       ctypes.POINTER(ctypes.c_int),
+                                       ctypes.c_int, ctypes.c_int,
+                                       ctypes.c_int, ctypes.c_double]
+_lib.bayes_batch_model_dim.restype = ctypes.c_int
+_lib.bayes_batch_model_dim.argtypes = [ctypes.c_void_p]
+_lib.bayes_batch_model_free.argtypes = [ctypes.c_void_p]
+_lib.bayes_nuts_sample_batch.restype = ctypes.c_int
+_lib.bayes_nuts_sample_batch.argtypes = [ctypes.c_void_p,
+                                         ctypes.POINTER(_NutsConfig),
+                                         ctypes.POINTER(ctypes.c_double),
+                                         ctypes.POINTER(_NutsResult)]
+
+def _collect_nuts(res, chains, draws, dim):
+    """Copy a _NutsResult into the standard dict and free it."""
+    draws_arr = np.ctypeslib.as_array(res.draws, shape=(chains, draws, dim)).copy()
+    out = {
+        "draws": draws_arr,
+        "accept_rate": np.ctypeslib.as_array(res.accept_rate, shape=(chains,)).copy(),
+        "step_size": np.ctypeslib.as_array(res.step_size, shape=(chains,)).copy(),
+        "divergences": np.ctypeslib.as_array(res.divergences, shape=(chains,)).copy(),
+        "treedepth_hits": np.ctypeslib.as_array(res.treedepth_hits, shape=(chains,)).copy(),
+    }
+    _lib.bayes_nuts_result_free(ctypes.byref(res))
+    flat = np.ascontiguousarray(draws_arr)
+    for name in ("rhat", "ess"):
+        buf = np.empty(dim)
+        getattr(_lib, f"bayes_{name}")(
+            flat.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+            chains, draws, dim,
+            buf.ctypes.data_as(ctypes.POINTER(ctypes.c_double)))
+        out[name] = buf
+    return out
+
+def nuts_sample_model(family, y, X, groups=None, prior_sd=2.5, chains=4,
+                      warmup=1000, draws=1000, target_accept=0.8, seed=2027,
+                      dense_mass=False, init=None):
+    """NUTS with the logpost entirely in C (no per-step Python callback).
+
+    family: 'logistic' | 'poisson' | 'linear' | 'negbin' | 'robust_t' |
+            'hier_logistic'. y: (n,), X: (n,P) (include intercept column).
+    groups: (n,) int group index, hier_logistic only (required there).
+    Returns the same dict as nuts_sample: draws (chains,draws,dim),
+    accept_rate, step_size, divergences, treedepth_hits, rhat, ess.
+    """
+    if family not in _BATCH_FAMILIES:
+        raise ValueError(f"unknown family {family!r}; "
+                         f"expected one of {sorted(_BATCH_FAMILIES)}")
+    if family in _BATCH_DISPATCH and prior_sd != 2.5:
+        raise ValueError(f"prior_sd is not supported for {family!r} "
+                         "(dispatches to the existing logpost with its "
+                         "built-in prior); leave it at 2.5")
+    y = np.ascontiguousarray(y, dtype=np.float64).ravel()
+    X = np.ascontiguousarray(X, dtype=np.float64)
+    if X.ndim == 1:
+        X = X.reshape(-1, 1)
+    if X.ndim != 2 or X.shape[0] != y.shape[0]:
+        raise ValueError(f"X shape {X.shape} incompatible with y shape {y.shape}")
+    n, P = X.shape
+    groups_p, G = None, 0
+    if family == "hier_logistic":
+        if groups is None:
+            raise ValueError("hier_logistic requires groups=(n,) group indices")
+        groups = np.ascontiguousarray(groups, dtype=np.int32).ravel()
+        if groups.shape[0] != n or groups.min() < 0:
+            raise ValueError("groups must be (n,) with values >= 0")
+        G = int(groups.max()) + 1
+        groups_p = groups.ctypes.data_as(ctypes.POINTER(ctypes.c_int))
+    elif groups is not None:
+        raise ValueError("groups is only used by hier_logistic")
+    model = _lib.bayes_batch_model_new(
+        _BATCH_FAMILIES[family],
+        y.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+        X.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+        groups_p, n, P, G, ctypes.c_double(prior_sd))
+    if not model:
+        raise RuntimeError("bayes_batch_model_new failed (bad input?)")
+    try:
+        dim = _lib.bayes_batch_model_dim(model)
+        init_p = None
+        if init is not None:
+            init_arr = np.ascontiguousarray(init, dtype=np.float64)
+            if init_arr.shape != (chains, dim):
+                raise ValueError(f"init shape {init_arr.shape} != {(chains, dim)}")
+            init_p = init_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_double))
+        # dim field is ignored/overwritten by bayes_nuts_sample_batch.
+        cfg = _NutsConfig(0, chains, warmup, draws, 10, target_accept,
+                          seed, 1 if dense_mass else 0)
+        res = _NutsResult()
+        rc = _lib.bayes_nuts_sample_batch(model, ctypes.byref(cfg), init_p,
+                                          ctypes.byref(res))
+        if rc != 0:
+            raise RuntimeError(f"bayes_nuts_sample_batch failed rc={rc}")
+        return _collect_nuts(res, chains, draws, dim)
+    finally:
+        _lib.bayes_batch_model_free(model)
