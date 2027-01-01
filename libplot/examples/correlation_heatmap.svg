@@ -1,0 +1,89 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="720" height="560" viewBox="0 0 720 560" font-family="Helvetica, Arial, sans-serif">
+<rect x="0" y="0" width="720" height="560" fill="#FFFFFF"/>
+<text x="360.0" y="26.0" text-anchor="middle" font-size="17" font-weight="bold" fill="#1A1A1A">Sector correlation (illustrative)</text>
+<text x="8.0" y="58.0" text-anchor="start" font-size="14" font-weight="bold" fill="#1A1A1A">60-day correlation</text>
+<text x="66.0" y="113.0" text-anchor="end" font-size="11" fill="#333333">XLK</text>
+<rect x="72.0" y="72.0" width="95.0" height="74.0" fill="#08306B" stroke="#FFFFFF"/>
+<text x="119.5" y="113.0" text-anchor="middle" font-size="10" fill="#FFFFFF">1</text>
+<rect x="167.0" y="72.0" width="95.0" height="74.0" fill="#4F97CA" stroke="#FFFFFF"/>
+<text x="214.5" y="113.0" text-anchor="middle" font-size="10" fill="#1A1A1A">0.72</text>
+<rect x="262.0" y="72.0" width="95.0" height="74.0" fill="#E3EEF9" stroke="#FFFFFF"/>
+<text x="309.5" y="113.0" text-anchor="middle" font-size="10" fill="#1A1A1A">0.38</text>
+<rect x="357.0" y="72.0" width="95.0" height="74.0" fill="#A2C9E5" stroke="#FFFFFF"/>
+<text x="404.5" y="113.0" text-anchor="middle" font-size="10" fill="#1A1A1A">0.55</text>
+<rect x="452.0" y="72.0" width="95.0" height="74.0" fill="#F7FBFF" stroke="#FFFFFF"/>
+<text x="499.5" y="113.0" text-anchor="middle" font-size="10" fill="#1A1A1A">0.31</text>
+<rect x="547.0" y="72.0" width="95.0" height="74.0" fill="#D8E7F5" stroke="#FFFFFF"/>
+<text x="594.5" y="113.0" text-anchor="middle" font-size="10" fill="#1A1A1A">0.42</text>
+<text x="66.0" y="187.0" text-anchor="end" font-size="11" fill="#333333">XLF</text>
+<rect x="72.0" y="146.0" width="95.0" height="74.0" fill="#4F97CA" stroke="#FFFFFF"/>
+<text x="119.5" y="187.0" text-anchor="middle" font-size="10" fill="#1A1A1A">0.72</text>
+<rect x="167.0" y="146.0" width="95.0" height="74.0" fill="#08306B" stroke="#FFFFFF"/>
+<text x="214.5" y="187.0" text-anchor="middle" font-size="10" fill="#FFFFFF">1</text>
+<rect x="262.0" y="146.0" width="95.0" height="74.0" fill="#83BADD" stroke="#FFFFFF"/>
+<text x="309.5" y="187.0" text-anchor="middle" font-size="10" fill="#1A1A1A">0.61</text>
+<rect x="357.0" y="146.0" width="95.0" height="74.0" fill="#93C2E1" stroke="#FFFFFF"/>
+<text x="404.5" y="187.0" text-anchor="middle" font-size="10" fill="#1A1A1A">0.58</text>
+<rect x="452.0" y="146.0" width="95.0" height="74.0" fill="#D2E3F3" stroke="#FFFFFF"/>
+<text x="499.5" y="187.0" text-anchor="middle" font-size="10" fill="#1A1A1A">0.44</text>
+<rect x="547.0" y="146.0" width="95.0" height="74.0" fill="#CADDF0" stroke="#FFFFFF"/>
+<text x="594.5" y="187.0" text-anchor="middle" font-size="10" fill="#1A1A1A">0.47</text>
+<text x="66.0" y="261.0" text-anchor="end" font-size="11" fill="#333333">XLE</text>
+<rect x="72.0" y="220.0" width="95.0" height="74.0" fill="#E3EEF9" stroke="#FFFFFF"/>
+<text x="119.5" y="261.0" text-anchor="middle" font-size="10" fill="#1A1A1A">0.38</text>
+<rect x="167.0" y="220.0" width="95.0" height="74.0" fill="#83BADD" stroke="#FFFFFF"/>
+<text x="214.5" y="261.0" text-anchor="middle" font-size="10" fill="#1A1A1A">0.61</text>
+<rect x="262.0" y="220.0" width="95.0" height="74.0" fill="#08306B" stroke="#FFFFFF"/>
+<text x="309.5" y="261.0" text-anchor="middle" font-size="10" fill="#FFFFFF">1</text>
+<rect x="357.0" y="220.0" width="95.0" height="74.0" fill="#DDEAF7" stroke="#FFFFFF"/>
+<text x="404.5" y="261.0" text-anchor="middle" font-size="10" fill="#1A1A1A">0.4</text>
+<rect x="452.0" y="220.0" width="95.0" height="74.0" fill="#E9F2FA" stroke="#FFFFFF"/>
+<text x="499.5" y="261.0" text-anchor="middle" font-size="10" fill="#1A1A1A">0.36</text>
+<rect x="547.0" y="220.0" width="95.0" height="74.0" fill="#F1F7FD" stroke="#FFFFFF"/>
+<text x="594.5" y="261.0" text-anchor="middle" font-size="10" fill="#1A1A1A">0.33</text>
+<text x="66.0" y="335.0" text-anchor="end" font-size="11" fill="#333333">XLV</text>
+<rect x="72.0" y="294.0" width="95.0" height="74.0" fill="#A2C9E5" stroke="#FFFFFF"/>
+<text x="119.5" y="335.0" text-anchor="middle" font-size="10" fill="#1A1A1A">0.55</text>
+<rect x="167.0" y="294.0" width="95.0" height="74.0" fill="#93C2E1" stroke="#FFFFFF"/>
+<text x="214.5" y="335.0" text-anchor="middle" font-size="10" fill="#1A1A1A">0.58</text>
+<rect x="262.0" y="294.0" width="95.0" height="74.0" fill="#DDEAF7" stroke="#FFFFFF"/>
+<text x="309.5" y="335.0" text-anchor="middle" font-size="10" fill="#1A1A1A">0.4</text>
+<rect x="357.0" y="294.0" width="95.0" height="74.0" fill="#08306B" stroke="#FFFFFF"/>
+<text x="404.5" y="335.0" text-anchor="middle" font-size="10" fill="#FFFFFF">1</text>
+<rect x="452.0" y="294.0" width="95.0" height="74.0" fill="#B2D1EA" stroke="#FFFFFF"/>
+<text x="499.5" y="335.0" text-anchor="middle" font-size="10" fill="#1A1A1A">0.52</text>
+<rect x="547.0" y="294.0" width="95.0" height="74.0" fill="#88BCDE" stroke="#FFFFFF"/>
+<text x="594.5" y="335.0" text-anchor="middle" font-size="10" fill="#1A1A1A">0.6</text>
+<text x="66.0" y="409.0" text-anchor="end" font-size="11" fill="#333333">XLU</text>
+<rect x="72.0" y="368.0" width="95.0" height="74.0" fill="#F7FBFF" stroke="#FFFFFF"/>
+<text x="119.5" y="409.0" text-anchor="middle" font-size="10" fill="#1A1A1A">0.31</text>
+<rect x="167.0" y="368.0" width="95.0" height="74.0" fill="#D2E3F3" stroke="#FFFFFF"/>
+<text x="214.5" y="409.0" text-anchor="middle" font-size="10" fill="#1A1A1A">0.44</text>
+<rect x="262.0" y="368.0" width="95.0" height="74.0" fill="#E9F2FA" stroke="#FFFFFF"/>
+<text x="309.5" y="409.0" text-anchor="middle" font-size="10" fill="#1A1A1A">0.36</text>
+<rect x="357.0" y="368.0" width="95.0" height="74.0" fill="#B2D1EA" stroke="#FFFFFF"/>
+<text x="404.5" y="409.0" text-anchor="middle" font-size="10" fill="#1A1A1A">0.52</text>
+<rect x="452.0" y="368.0" width="95.0" height="74.0" fill="#08306B" stroke="#FFFFFF"/>
+<text x="499.5" y="409.0" text-anchor="middle" font-size="10" fill="#FFFFFF">1</text>
+<rect x="547.0" y="368.0" width="95.0" height="74.0" fill="#69ACD5" stroke="#FFFFFF"/>
+<text x="594.5" y="409.0" text-anchor="middle" font-size="10" fill="#1A1A1A">0.66</text>
+<text x="66.0" y="483.0" text-anchor="end" font-size="11" fill="#333333">XLP</text>
+<rect x="72.0" y="442.0" width="95.0" height="74.0" fill="#D8E7F5" stroke="#FFFFFF"/>
+<text x="119.5" y="483.0" text-anchor="middle" font-size="10" fill="#1A1A1A">0.42</text>
+<rect x="167.0" y="442.0" width="95.0" height="74.0" fill="#CADDF0" stroke="#FFFFFF"/>
+<text x="214.5" y="483.0" text-anchor="middle" font-size="10" fill="#1A1A1A">0.47</text>
+<rect x="262.0" y="442.0" width="95.0" height="74.0" fill="#F1F7FD" stroke="#FFFFFF"/>
+<text x="309.5" y="483.0" text-anchor="middle" font-size="10" fill="#1A1A1A">0.33</text>
+<rect x="357.0" y="442.0" width="95.0" height="74.0" fill="#88BCDE" stroke="#FFFFFF"/>
+<text x="404.5" y="483.0" text-anchor="middle" font-size="10" fill="#1A1A1A">0.6</text>
+<rect x="452.0" y="442.0" width="95.0" height="74.0" fill="#69ACD5" stroke="#FFFFFF"/>
+<text x="499.5" y="483.0" text-anchor="middle" font-size="10" fill="#1A1A1A">0.66</text>
+<rect x="547.0" y="442.0" width="95.0" height="74.0" fill="#08306B" stroke="#FFFFFF"/>
+<text x="594.5" y="483.0" text-anchor="middle" font-size="10" fill="#FFFFFF">1</text>
+<text x="119.5" y="532.0" text-anchor="middle" font-size="11" fill="#333333">XLK</text>
+<text x="214.5" y="532.0" text-anchor="middle" font-size="11" fill="#333333">XLF</text>
+<text x="309.5" y="532.0" text-anchor="middle" font-size="11" fill="#333333">XLE</text>
+<text x="404.5" y="532.0" text-anchor="middle" font-size="11" fill="#333333">XLV</text>
+<text x="499.5" y="532.0" text-anchor="middle" font-size="11" fill="#333333">XLU</text>
+<text x="594.5" y="532.0" text-anchor="middle" font-size="11" fill="#333333">XLP</text>
+</svg>

@@ -1,0 +1,66 @@
+# libplot
+
+Dependency-free C plotting to **SVG** — vector output that embeds
+directly in GitHub READMEs, scales without rasterising, and needs
+nothing beyond `libm`.
+
+Style follows a fixed scientific-figure convention: white
+background, bold titles, panel letters (`a ·`, `b ·`, …), direct
+labels instead of legends (legend optional), minimal axes (left +
+bottom), thin gridlines, and 5-step sequential palettes that stay
+readable in black-and-white (dark = large/emphasis; series also
+differ by line width and dash pattern).
+
+## Palettes
+
+| Palette | Steps (dark → light) | Use |
+|---|---|---|
+| Blues (default) | `#08306B #2171B5 #6BAED6 #C6DBEF #F7FBFF` | finance / engineering |
+| Indigo–rose | `#1A1A40 #4E4C8C #A77CA6 #E7B6B6 #FBEDEA` | distributions, trajectories |
+| Teal–gold | `#0F2A3D #23626E #4F9E96 #E9BE55 #F5F1E3` | grouped comparisons |
+| Purple–pink–green | `#3B0F3F #7A2E6B #C0567A #B5CF6B #F4F7D9` | composition, diverging |
+
+## Quickstart
+
+```c
+#include "plot.h"
+Plot *p = plot_create(900, 440, "Equity curve");
+PlotPanel *a = plot_add_panel(p, 0, 0, 1, 1, NULL);
+plot_ci_band(a, x, lo, hi, n, 3);
+plot_line(a, x, strat, n, "strategy", 0);   /* direct label */
+plot_line(a, x, bench, n, "SPY", 1);
+plot_set_xlabel(a, "trading days");
+plot_set_ylabel(a, "growth of 100");
+plot_save(p, "equity.svg");
+plot_free(p);
+```
+
+```sh
+make test        # unit tests + regenerates examples/*.svg
+```
+
+## Chart types
+
+Line (multi-series), scatter, grouped bar, diverging bar,
+histogram, heatmap (sequential colour interpolation, cell values),
+error bars, CI bands, box plots (1.5 IQR whiskers, outlier dots).
+Multi-panel grids with automatic lettering; linear and log10 axes;
+nice-number tick selection; autoscaling with manual override.
+
+Examples (`examples/examples.c`, illustrative data):
+`equity_curve.svg`, `sector_diverging.svg`,
+`correlation_heatmap.svg`.
+
+## Limits (honest)
+
+- **No interactivity** — static SVG only. For hover/zoom, render
+  the same data in a browser library instead.
+- **No PNG output.** Convert with e.g. `rsvg-convert -w 1600 in.svg
+  -o out.png`, Inkscape, or a headless browser. SVG is the native
+  format because it embeds in GitHub and stays sharp in print.
+- **Fonts are system fonts** (Helvetica/Arial fallback chain);
+  text metrics are approximated, so very long direct labels can
+  overflow the right margin — shorten labels or widen the figure.
+- No date axis (plot day index and label manually), no twin axes,
+  no contour/3D, heatmap is the only matrix view.
+- Box plot is the simplified Tukey form; no notches/violin.

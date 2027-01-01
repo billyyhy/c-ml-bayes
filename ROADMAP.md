@@ -1,6 +1,6 @@
 # Roadmap
 
-Six libraries are the foundation. Expansion follows research needs,
+Seven libraries are the foundation. Expansion follows research needs,
 one layer at a time, each verified against known answers before it
 is called done. No parity claims with scikit-learn / PyTorch / Stan.
 
@@ -24,6 +24,9 @@ is called done. No parity claims with scikit-learn / PyTorch / Stan.
   Weibull/lognormal censored MLE, reliability/MTBF.
 - **CI + benchmarks** — GitHub Actions runs all six test suites;
   benchmarks/ records baselines.
+- **libplot** — dependency-free SVG plotting (line/scatter/bar/
+  diverging/histogram/heatmap/errorbar/CI band/box, multi-panel,
+  log axes, scientific-figure palettes, direct labels).
 - **libml** — tensor autodiff (incl. exp/log/gather/scatter),
   NN/RNN/LSTM/GRU/transformer, classical ML (SVM/GP/GMM/NB/LDA/QDA/
   DBSCAN/isolation forest/t-SNE), CART/random forest/histogram GBM

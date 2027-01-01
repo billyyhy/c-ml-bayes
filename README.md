@@ -16,6 +16,7 @@ documented in each library's README.
 | [`librl/`](librl/) | Reinforcement learning: bandits (UCB, Thompson), MDP dynamic programming, tabular TD, DQN/A2C/PPO, DDPG/TD3/SAC, CartPole/Pendulum/LQR environments |
 | [`libts/`](libts/) | Time series: ACF/PACF, AR/ARMA, GARCH(1,1), Kalman filter/smoother, ADF test, forecasts with intervals |
 | [`libstats/`](libstats/) | Survival & reliability: Kaplan-Meier, log-rank, Cox PH (Efron ties), Weibull/lognormal censored MLE, MTBF |
+| [`libplot/`](libplot/) | SVG plotting: line/scatter/bar/diverging/histogram/heatmap/errorbar/CI band/box, multi-panel, log axes, 5-step sequential palettes, direct labels |
 | [`libml/`](libml/) | Tensor autodiff (exp/log/gather/scatter, axis reductions), NN/RNN/LSTM/GRU/transformer layers, classical ML (SVM, GP, GMM, naive Bayes, LDA/QDA, DBSCAN, isolation forest, t-SNE, k-means, PCA), CART / random forest / histogram GBM (NaN + categorical native, multiclass, early stopping), preprocessing/pipeline, hyperparameter search incl. Bayesian optimization, model serialization |
 
 Both depend only on `libm`. Python bindings (ctypes, scikit-learn-style
@@ -29,6 +30,7 @@ cd ../libquant && make test  # options, metrics, backtest, portfolio
 cd ../librl && make test     # bandits, DP, TD, cliff walking
 cd ../libts && make test     # ARMA, GARCH, Kalman, ADF
 cd ../libstats && make test  # KM, Cox, Weibull
+cd ../libplot && make test   # SVG structure, ticks, scales
 cd ../libml && make test     # tensor, classical, trees, deep layers, Python
 ```
 
