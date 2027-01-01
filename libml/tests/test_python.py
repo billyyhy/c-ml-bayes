@@ -82,6 +82,30 @@ scores = libml.cross_val_score(
 print("  RF CV scores:", np.round(scores, 3))
 check("cross_val_score mean>0.9", scores.mean() > 0.9)
 
+
+# classical round 2 + hist GBM
+rng2 = np.random.default_rng(7)
+Xc = rng2.normal(size=(300, 2)); yc = (Xc[:, 0]**2 + Xc[:, 1]**2 > 1.5).astype(int)
+check("SVC rbf circles acc>0.9", libml.SVC().fit(Xc, yc).score(Xc, yc) > 0.9)
+xg = np.linspace(0, 6, 60).reshape(-1, 1); yg = np.sin(xg[:, 0])
+gp = libml.GaussianProcessRegressor().fit(xg, yg)
+mu, sd = gp.predict(xg, return_std=True)
+check("GP rmse<0.3", np.sqrt(np.mean((mu-yg)**2)) < 0.3 and np.all(sd >= 0))
+Xb = np.vstack([rng2.normal(-2, 0.5, (100, 2)), rng2.normal(2, 0.5, (100, 2))])
+gmm = libml.GaussianMixture(n_components=2, seed=3).fit(Xb)
+check("GMM means recovered", np.abs(np.sort(gmm.means_[:, 0]) - [-2, 2]).max() < 0.3)
+yb = np.array([0]*100 + [1]*100)
+check("GaussianNB acc>0.9", libml.GaussianNB().fit(Xb, yb).score(Xb, yb) > 0.9)
+check("LDA acc>0.9", libml.LinearDiscriminantAnalysis().fit(Xb, yb).score(Xb, yb) > 0.9)
+check("QDA acc>0.9", libml.QuadraticDiscriminantAnalysis().fit(Xb, yb).score(Xb, yb) > 0.9)
+db = libml.DBSCAN(eps=0.6, min_samples=5).fit(Xb)
+check("DBSCAN 2 clusters", db.n_clusters_ == 2)
+Xn = Xc.copy(); Xn[::7, 0] = np.nan
+hgb = libml.HistGradientBoostingClassifier(n_estimators=100).fit(Xn, yc)
+check("HistGBM NaN acc>0.85", hgb.score(Xn, yc) > 0.85)
+check("HistGBM importance sums to 1",
+      abs(hgb.feature_importances_.sum() - 1) < 1e-9)
+
 # integration pipeline libml + libbayes
 from libml_libbayes_pipeline import main as pipeline
 out = pipeline()

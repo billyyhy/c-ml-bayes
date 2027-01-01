@@ -379,3 +379,244 @@ _lib.ml_linear_predict.argtypes = [DP, _I, _I, DP, _D, DP]
 _lib.ml_logistic_regression_fit.argtypes = [DP, IP, _I, _I, _D, _I, _D, DP, DP]
 _lib.ml_logistic_predict_proba.argtypes = [DP, _I, _I, DP, _D, DP]
 _lib.ml_train_test_split.argtypes = [_I, _D, VP, IP, IP, IP, IP]
+
+# ---------------- classical round 2 + hist GBM ----------------
+class SVC(_HandleModel):
+    """Binary SVM (simplified Platt SMO). kernel: 'rbf' or 'linear'."""
+    _free = "ml_svm_free"
+    def __init__(self, C=1.0, gamma=0.0, kernel="rbf", max_iter=200):
+        self.C, self.gamma, self.kernel, self.max_iter = C, gamma, kernel, max_iter
+    def fit(self, X, y):
+        X = _X(X); y = np.ascontiguousarray(y, dtype=np.int32)
+        self._h = _lib.ml_svm_fit(_dp(X), _ip(y), X.shape[0], X.shape[1],
+                                  self.C, self.gamma,
+                                  {"linear": 0, "rbf": 1}[self.kernel], self.max_iter)
+        if not self._h: raise ValueError("SVM fit failed")
+        return self
+    def decision_function(self, X):
+        X = _X(X); out = np.empty(X.shape[0])
+        _lib.ml_svm_decision(self._h, _dp(X), X.shape[0], _dp(out)); return out
+    def predict(self, X):
+        X = _X(X); out = np.empty(X.shape[0], np.int32)
+        _lib.ml_svm_predict_class(self._h, _dp(X), X.shape[0], _ip(out)); return out
+    def score(self, X, y): return accuracy_score(y, self.predict(X))
+
+class GaussianProcessRegressor(_HandleModel):
+    _free = "ml_gp_free"
+    def __init__(self, lengthscale=1.0, signal_var=0.0, noise_var=1e-6,
+                 optimize=True):
+        self.lengthscale, self.signal_var = lengthscale, signal_var
+        self.noise_var, self.optimize = noise_var, optimize
+    def fit(self, X, y):
+        X = _X(X); y = np.ascontiguousarray(y, dtype=np.float64)
+        self._h = _lib.ml_gp_fit(_dp(X), _dp(y), X.shape[0], X.shape[1],
+                                 self.lengthscale, self.signal_var,
+                                 self.noise_var, 1 if self.optimize else 0)
+        if not self._h: raise ValueError("GP fit failed")
+        self.log_marginal_likelihood_ = _lib.ml_gp_log_marginal_likelihood(self._h)
+        return self
+    def predict(self, X, return_std=False):
+        X = _X(X); mean = np.empty(X.shape[0]); var = np.empty(X.shape[0])
+        _lib.ml_gp_predict(self._h, _dp(X), X.shape[0], _dp(mean), _dp(var))
+        return (mean, np.sqrt(np.maximum(var, 0))) if return_std else mean
+    def score(self, X, y): return r2_score(y, self.predict(X))
+
+class GaussianMixture(_HandleModel):
+    _free = "ml_gmm_free"
+    def __init__(self, n_components=2, max_iter=300, reg=1e-6, seed=2027):
+        self.k, self.max_iter, self.reg, self.seed = n_components, max_iter, reg, seed
+    def fit(self, X):
+        X = _X(X); rng = _rng(self.seed)
+        self._h = _lib.ml_gmm_fit(_dp(X), X.shape[0], X.shape[1], self.k,
+                                  self.max_iter, self.reg, ctypes.byref(rng))
+        if not self._h: raise ValueError("GMM fit failed")
+        self.means_ = np.ctypeslib.as_array(
+            ctypes.cast(_lib.ml_gmm_means(self._h), DP),
+            shape=(self.k, X.shape[1])).copy()
+        self.weights_ = np.ctypeslib.as_array(
+            ctypes.cast(_lib.ml_gmm_weights(self._h), DP),
+            shape=(self.k,)).copy()
+        self.loglikelihood_ = _lib.ml_gmm_loglikelihood(self._h)
+        return self
+    def predict_proba(self, X):
+        X = _X(X); out = np.empty((X.shape[0], self.k))
+        _lib.ml_gmm_predict_proba(self._h, _dp(X), X.shape[0], _dp(out)); return out
+    def predict(self, X):
+        X = _X(X); out = np.empty(X.shape[0], np.int32)
+        _lib.ml_gmm_predict(self._h, _dp(X), X.shape[0], _ip(out)); return out
+
+class _NbBase(_HandleModel):
+    _free = "ml_nb_free"
+    def predict_proba(self, X):
+        X = _X(X); out = np.empty((X.shape[0], self._ncls))
+        _lib.ml_nb_predict_proba(self._h, _dp(X), X.shape[0], _dp(out)); return out
+    def predict(self, X): return self.predict_proba(X).argmax(1)
+    def score(self, X, y): return accuracy_score(y, self.predict(X))
+
+class GaussianNB(_NbBase):
+    def fit(self, X, y):
+        X = _X(X); y = np.ascontiguousarray(y, dtype=np.int32)
+        self._ncls = int(y.max())+1
+        self._h = _lib.ml_nb_gaussian_fit(_dp(X), _ip(y), X.shape[0],
+                                          X.shape[1], self._ncls)
+        return self
+
+class MultinomialNB(_NbBase):
+    def __init__(self, alpha=1.0): self.alpha = alpha
+    def fit(self, X, y):
+        X = _X(X); y = np.ascontiguousarray(y, dtype=np.int32)
+        self._ncls = int(y.max())+1
+        self._h = _lib.ml_nb_multinomial_fit(_dp(X), _ip(y), X.shape[0],
+                                             X.shape[1], self._ncls, self.alpha)
+        return self
+
+class _Discriminant(_HandleModel):
+    def predict_proba(self, X):
+        X = _X(X); out = np.empty((X.shape[0], self._ncls))
+        getattr(_lib, self._proba)(self._h, _dp(X), X.shape[0], _dp(out)); return out
+    def predict(self, X): return self.predict_proba(X).argmax(1)
+    def score(self, X, y): return accuracy_score(y, self.predict(X))
+
+class LinearDiscriminantAnalysis(_Discriminant):
+    _free = "ml_lda_free"; _proba = "ml_lda_predict_proba"
+    def __init__(self, shrinkage=0.0): self.shrinkage = shrinkage
+    def fit(self, X, y):
+        X = _X(X); y = np.ascontiguousarray(y, dtype=np.int32)
+        self._ncls = int(y.max())+1
+        self._h = _lib.ml_lda_fit(_dp(X), _ip(y), X.shape[0], X.shape[1],
+                                  self._ncls, self.shrinkage)
+        return self
+
+class QuadraticDiscriminantAnalysis(_Discriminant):
+    _free = "ml_qda_free"; _proba = "ml_qda_predict_proba"
+    def __init__(self, reg=1e-6): self.reg = reg
+    def fit(self, X, y):
+        X = _X(X); y = np.ascontiguousarray(y, dtype=np.int32)
+        self._ncls = int(y.max())+1
+        self._h = _lib.ml_qda_fit(_dp(X), _ip(y), X.shape[0], X.shape[1],
+                                  self._ncls, self.reg)
+        return self
+
+class DBSCAN:
+    def __init__(self, eps=0.5, min_samples=5):
+        self.eps, self.min_samples = eps, min_samples
+    def fit(self, X):
+        X = _X(X); self.labels_ = np.empty(X.shape[0], np.int32)
+        rc = _lib.ml_dbscan(_dp(X), X.shape[0], X.shape[1], self.eps,
+                            self.min_samples, _ip(self.labels_))
+        if rc < 0: raise ValueError("DBSCAN failed")
+        self.n_clusters_ = rc; return self
+    def fit_predict(self, X): return self.fit(X).labels_
+
+class IsolationForest(_HandleModel):
+    _free = "ml_iforest_free"
+    def __init__(self, n_estimators=100, subsample=256, seed=2027):
+        self.n_estimators, self.subsample, self.seed = n_estimators, subsample, seed
+    def fit(self, X):
+        X = _X(X); rng = _rng(self.seed)
+        self._h = _lib.ml_iforest_fit(_dp(X), X.shape[0], X.shape[1],
+                                      self.n_estimators, self.subsample,
+                                      ctypes.byref(rng))
+        return self
+    def score_samples(self, X):
+        """Higher = more anomalous (note: sklearn uses opposite sign)."""
+        X = _X(X); out = np.empty(X.shape[0])
+        _lib.ml_iforest_score(self._h, _dp(X), X.shape[0], _dp(out)); return out
+
+class _HistGbmConfig(ctypes.Structure):
+    _fields_ = [("n_estimators", _I), ("learning_rate", _D), ("max_depth", _I),
+                ("min_samples_leaf", _I), ("subsample", _D), ("max_bins", _I),
+                ("early_stopping_rounds", _I), ("categorical", IP)]
+
+class _HistGbmBase(_HandleModel):
+    _free = "ml_hist_gbm_free"
+    def _make_cfg(self, d):
+        cat = None
+        if self.categorical is not None:
+            cat_arr = np.zeros(d, np.int32)
+            cat_arr[list(self.categorical)] = 1
+            self._cat_arr = np.ascontiguousarray(cat_arr)
+            cat = _ip(self._cat_arr)
+        return _HistGbmConfig(self.n_estimators, self.learning_rate,
+                              self.max_depth, self.min_samples_leaf,
+                              self.subsample, self.max_bins,
+                              self.early_stopping_rounds, cat)
+    def _finish(self, d):
+        self.best_iteration_ = _lib.ml_hist_gbm_best_iteration(self._h)
+        self.feature_importances_ = np.empty(d)
+        _lib.ml_hist_gbm_feature_importance(self._h, _dp(self.feature_importances_))
+        return self
+
+class HistGradientBoostingClassifier(_HistGbmBase):
+    """Histogram GBM, multiclass softmax, NaN-aware, categorical support.
+    categorical: iterable of feature indices treated as integer codes."""
+    def __init__(self, n_estimators=200, learning_rate=0.1, max_depth=6,
+                 min_samples_leaf=1, subsample=1.0, max_bins=255,
+                 early_stopping_rounds=0, categorical=None, seed=2027):
+        self.n_estimators, self.learning_rate = n_estimators, learning_rate
+        self.max_depth, self.min_samples_leaf = max_depth, min_samples_leaf
+        self.subsample, self.max_bins = subsample, max_bins
+        self.early_stopping_rounds = early_stopping_rounds
+        self.categorical, self.seed = categorical, seed
+    def fit(self, X, y, X_val=None, y_val=None):
+        X = _X(X); y = np.ascontiguousarray(y, dtype=np.int32)
+        self._ncls = int(y.max())+1; cfg = self._make_cfg(X.shape[1])
+        rng = _rng(self.seed)
+        if X_val is not None:
+            Xv = _X(X_val); yv = np.ascontiguousarray(y_val, dtype=np.int32)
+            args = (_dp(Xv), _ip(yv), Xv.shape[0])
+        else:
+            args = (None, None, 0)
+        self._h = _lib.ml_hist_gbm_classifier_fit(
+            _dp(X), _ip(y), X.shape[0], X.shape[1], self._ncls,
+            ctypes.byref(cfg), args[0], args[1], args[2], ctypes.byref(rng))
+        if not self._h: raise ValueError("HistGBM fit failed")
+        return self._finish(X.shape[1])
+    def predict_proba(self, X):
+        X = _X(X); out = np.empty((X.shape[0], self._ncls))
+        _lib.ml_hist_gbm_predict_proba(self._h, _dp(X), X.shape[0], _dp(out))
+        return out
+    def predict(self, X): return self.predict_proba(X).argmax(1)
+    def score(self, X, y): return accuracy_score(y, self.predict(X))
+
+class HistGradientBoostingRegressor(_HistGbmBase):
+    def __init__(self, n_estimators=200, learning_rate=0.1, max_depth=6,
+                 min_samples_leaf=1, subsample=1.0, max_bins=255,
+                 early_stopping_rounds=0, categorical=None, seed=2027):
+        self.n_estimators, self.learning_rate = n_estimators, learning_rate
+        self.max_depth, self.min_samples_leaf = max_depth, min_samples_leaf
+        self.subsample, self.max_bins = subsample, max_bins
+        self.early_stopping_rounds = early_stopping_rounds
+        self.categorical, self.seed = categorical, seed
+    def fit(self, X, y, X_val=None, y_val=None):
+        X = _X(X); y = np.ascontiguousarray(y, dtype=np.float64)
+        cfg = self._make_cfg(X.shape[1]); rng = _rng(self.seed)
+        if X_val is not None:
+            Xv = _X(X_val); yv = np.ascontiguousarray(y_val, dtype=np.float64)
+            args = (_dp(Xv), _dp(yv), Xv.shape[0])
+        else:
+            args = (None, None, 0)
+        self._h = _lib.ml_hist_gbm_regressor_fit(
+            _dp(X), _dp(y), X.shape[0], X.shape[1], ctypes.byref(cfg),
+            args[0], args[1], args[2], ctypes.byref(rng))
+        if not self._h: raise ValueError("HistGBM fit failed")
+        return self._finish(X.shape[1])
+    def predict(self, X):
+        X = _X(X); out = np.empty(X.shape[0])
+        _lib.ml_hist_gbm_predict(self._h, _dp(X), X.shape[0], _dp(out)); return out
+    def score(self, X, y): return r2_score(y, self.predict(X))
+
+for _f in ("ml_svm_fit", "ml_gp_fit", "ml_gmm_fit", "ml_nb_gaussian_fit",
+           "ml_nb_multinomial_fit", "ml_lda_fit", "ml_qda_fit",
+           "ml_iforest_fit", "ml_hist_gbm_classifier_fit",
+           "ml_hist_gbm_regressor_fit", "ml_gmm_means", "ml_gmm_weights"):
+    getattr(_lib, _f).restype = VP
+for _f in ("ml_gp_log_marginal_likelihood", "ml_gmm_loglikelihood"):
+    getattr(_lib, _f).restype = ctypes.c_double
+_lib.ml_svm_fit.argtypes = [DP, IP, _I, _I, _D, _D, _I, _I]
+_lib.ml_gp_fit.argtypes = [DP, DP, _I, _I, _D, _D, _D, _I]
+_lib.ml_gmm_fit.argtypes = [DP, _I, _I, _I, _I, _D, VP]
+_lib.ml_nb_multinomial_fit.argtypes = [DP, IP, _I, _I, _I, _D]
+_lib.ml_lda_fit.argtypes = [DP, IP, _I, _I, _I, _D]
+_lib.ml_qda_fit.argtypes = [DP, IP, _I, _I, _I, _D]
+_lib.ml_dbscan.argtypes = [DP, _I, _I, _D, _I, IP]

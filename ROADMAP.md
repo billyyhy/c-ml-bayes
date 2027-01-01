@@ -22,14 +22,17 @@ is called done. No parity claims with scikit-learn / PyTorch / Stan.
   Weibull/lognormal censored MLE, reliability/MTBF.
 - **CI + benchmarks** — GitHub Actions runs all six test suites;
   benchmarks/ records baselines.
-- **libml** — tensor autodiff, NN/conv/attention/embedding/norms,
-  classical ML, CART/random forest/gradient boosting, CV/metrics,
-  scikit-learn-style Python binding.
+- **libml** — tensor autodiff (incl. exp/log/gather/scatter),
+  NN/RNN/LSTM/GRU/transformer, classical ML (SVM/GP/GMM/NB/LDA/QDA/
+  DBSCAN/isolation forest/t-SNE), CART/random forest/histogram GBM
+  (NaN + categorical native, multiclass, early stopping, feature
+  importance), preprocessing/pipeline, Bayesian optimization,
+  model serialization, scikit-learn-style Python binding.
 
 ## Planned (candidates, by need)
 
 - Python bindings for libquant / librl / libts / libstats
-- libml tensor ops: exp/log/gather (unblocks PPO-style losses)
+- libml: concat/slice tensor ops, UMAP, SVM multiclass, GP ARD
 - Examples gallery (each example runnable, output checked)
 
 ## Principles

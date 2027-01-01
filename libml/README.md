@@ -80,23 +80,69 @@ API 簡化，邊界寫明喺下面。
 - Dropout eval 確定性 identity、train 同 seed 同 mask；
   BatchNorm running stats 收斂到真 mean/var，eval 輸出 mean~0
 
+## Phase E（2027-01-01 完成）：補齊五類缺口
+
+### 1. Tensor
+- exp/log/sqrt/pow（scalar + broadcasting 雙邊導數）、gather/scatter_add
+  （重複 index gradient 累加）、sum/mean axis reduction（keepdim、負 axis）
+- 唔相容 broadcast 回 NULL 唔 crash；76 checks，gradcheck 最大差 1.8e-8
+
+### 2. Classical
+- SVM（簡化 Platt SMO，linear/RBF，二分類）、GP regression（RBF、
+  marginal likelihood 揀 hyperparameter、predictive variance）
+- GMM（full covariance EM）、Naive Bayes（Gaussian/multinomial）、
+  LDA/QDA、DBSCAN、Isolation forest、t-SNE（exact O(n^2)）
+- 驗證：SVM XOR/circles acc 1.0、GP 95% coverage 0.98、GMM means
+  誤差 0.018、QDA 喺唔同 covariance 數據 0.917 vs LDA 0.580、
+  DBSCAN moons purity 1.0、t-SNE 團間/團內比 3.29
+- UMAP 跳過：fuzzy simplicial set + SGD embedding 工程量大、
+  驗證基準弱，t-SNE 已覆蓋細數據可視化需要
+
+### 3. Tree 系（histogram 引擎，src/trees2.c）
+- Histogram GBM（quantile binning <=256 bins）、多分類 softmax、
+  NaN 方向學習（唔使 imputation）、categorical native one-vs-rest
+  split（最多 128 code）、early stopping（截斷至 best round）、
+  impurity + permutation feature importance
+- 驗證：regression R2 0.990、3-class acc 0.987、NaN 帶 label
+  acc 0.886（隨機 0.5）、categorical acc 1.0、early stopping
+  best_iteration 19/500
+
+### 4. DL
+- RNN/LSTM/GRU（BPTT via autodiff unroll）、transformer encoder
+  block（pre-norm）、模型序列化（LML1 binary format + version，
+  load 全驗證先寫入、round-trip bit-identical）
+- 驗證：gradcheck ~1e-10、LSTM 延遲記憶 eval acc 1.000、
+  transformer loss 1.52->0.006
+- Mixed precision 唔做：double-only 設計，CPU 無速度收益；
+  GPU 唔做：零依賴定位，大規模訓練用 PyTorch 類框架
+
+### 5. 工程
+- Imputer（mean/median）、MinMaxScaler、OneHot/Ordinal encoder、
+  Pipeline（imputer->scaler->logistic/RF/GBM）
+- Grid/random search、Bayesian optimization（GP + EI，Branin
+  搵到 0.541 vs 全局最優 0.398；8 seeds 全 <1.0）
+- Python binding 擴充：SVC、GaussianProcessRegressor、
+  GaussianMixture、GaussianNB/MultinomialNB、LDA/QDA、DBSCAN、
+  IsolationForest、HistGradientBoosting Classifier/Regressor
+
 ## 誠實邊界（未有 / 簡化）
 - Tensor：只有 double、只有 CPU、matmul/transpose 只支援 2D
   （batched matmul 只支援 3D）、無 slicing/view（reshape/permute
   係 copy）、無 sparse、無 dtype 系統
 - Autodiff：無 higher-order gradient、無 checkpointing、
   graph 唔可以重用（每 iteration 重建，arena 釋放）
-- NN：無 RNN/LSTM/GRU、無 conv transpose/1D/3D、無 groupnorm、
+- NN：無 conv transpose/1D/3D、無 groupnorm、無 bidirectional/
+  packed sequence、RNN 輸出組裝 O(T^2)（無 concat op 嘅代價）、
   attention 無 flash 優化（materialise T x T scores）、
   conv 係 direct convolution（無 im2col/GEMM，大圖慢）、
   無 mixed precision、無 gradient checkpointing
 - Optimizer：無 lr scheduler、weight decay 要手動加 L2
-- Classical：無 SVM、naive Bayes、clustering 只有 KMeans、
-  無 pipeline/grid search
-- Tree 系：exact split search（無 histogram-based split，
-  大數據慢過 XGBoost/LightGBM 好多）、無 categorical feature
-  原生支援、無 missing value 處理、GBM 只做二分類（無多分類）、
-  無 early stopping、無 feature importance 輸出
+- Classical：SVM 只做二分類（無 one-vs-rest wrapper）、GP 單一
+  isotropic lengthscale（無 ARD）、GMM/QDA full covariance 只啱細 d、
+  SVM/GP/t-SNE/DBSCAN 全部 exact O(n^2) 記憶體、無 UMAP
+- Tree 系：舊 exact-split 引擎保留；histogram 引擎每 node 重建
+  histogram（無 subtraction/leaf-wise），百萬行仍慢過 LightGBM；
+  categorical 只做 one-vs-rest、無 colsample/monotonic/sample weight
 - 無 GPU、無多線程、無 BLAS（matmul 係 naive triple loop，
   大 matrix 會慢過 PyTorch 好多）
 - API 唔跟 PyTorch/sklearn 簽名，係 C 風格重新設計
@@ -135,13 +181,13 @@ API 簡化，邊界寫明喺下面。
   CV mean 0.947、整合 pipeline 三項
 
 ## 之後可選方向
-- matmul cache blocking / BLAS 連結、histogram tree split
-- RNN/LSTM、SVM、naive Bayes、多分類 GBM、feature importance
+- matmul cache blocking / BLAS 連結、concat/slice tensor op
+- UMAP、SVM 多分類、GP ARD
 - Tensor/deep 層 Python binding（需要 graph 封裝設計，唔係逐 op）
 - 同 prediction ledger pipeline 正式接駁（libml 特徵 -> libbayes 校準）
 
 ## 用法
-    make test          # C 測試 A+B+C + Python 測試
+    make test          # C 測試 A+B+C+E + Python 測試
     python3 examples/libml_libbayes_pipeline.py
 
     import sys; sys.path.insert(0, "python")

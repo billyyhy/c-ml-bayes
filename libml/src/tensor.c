@@ -29,7 +29,10 @@ enum Op { OP_LEAF, OP_ADD, OP_SUB, OP_MUL, OP_DIV, OP_SCALE, OP_MATMUL,
           OP_RESHAPE, OP_PERMUTE, OP_BATCHED_MATMUL, OP_SOFTMAX,
           OP_CONV2D, OP_MAXPOOL, OP_AVGPOOL, OP_EMBEDDING,
           OP_LAYERNORM, OP_BATCHNORM, OP_DROPOUT, OP_ATTENTION,
-          OP_ADD_CONST };
+          OP_ADD_CONST,
+          /* Tensor gap fill: elementwise math / gather / axis reduce */
+          OP_EXP, OP_LOG, OP_SQRT, OP_POW_SCALAR, OP_POW,
+          OP_GATHER, OP_SCATTER_ADD, OP_SUM_AXIS, OP_MEAN_AXIS };
 struct MlTensor {
     double *data, *grad;
     int shape[ML_MAX_DIMS], ndim, numel;
@@ -118,9 +121,27 @@ static void aligned_strides(const MlTensor *t, int nd, int *strides){
 static void unravel(int idx, const int *shape, int nd, int *coords){
     for (int i = nd-1; i >= 0; i--){ coords[i] = idx % shape[i]; idx /= shape[i]; }
 }
+/* Normalise a possibly-negative axis; -1 if out of range. */
+static int normalize_axis(int axis, int ndim){
+    if (axis < 0) axis += ndim;
+    return (axis >= 0 && axis < ndim) ? axis : -1;
+}
+static void strides_of(const int *shape, int nd, int *strides){
+    for (int i = 0; i < nd; i++){
+        strides[i] = 1;
+        for (int j = i+1; j < nd; j++) strides[i] *= shape[j];
+    }
+}
+static int flat_index(const int *coords, const int *strides, int nd){
+    int idx = 0;
+    for (int i = 0; i < nd; i++) idx += coords[i]*strides[i];
+    return idx;
+}
 static MlTensor *binary_op(MlCtx *ctx, MlTensor *a, MlTensor *b, int op){
+    if (!ctx || !a || !b) return NULL;
     int shape[ML_MAX_DIMS] = {1,1,1,1};
     int nd = broadcast_shape(a, b, shape);
+    if (nd < 0) return NULL;          /* incompatible broadcast shapes */
     MlTensor *t = new_tensor(ctx, shape, nd);
     t->op = op; t->in[0] = a; t->in[1] = b;
     int sa[ML_MAX_DIMS], sb[ML_MAX_DIMS];
@@ -131,7 +152,7 @@ static MlTensor *binary_op(MlCtx *ctx, MlTensor *a, MlTensor *b, int op){
         for (int k = 0; k < nd; k++){ ia += c[k]*sa[k]; ib += c[k]*sb[k]; }
         double x = a->data[ia], y = b->data[ib];
         t->data[i] = op==OP_ADD ? x+y : op==OP_SUB ? x-y :
-                     op==OP_MUL ? x*y : x/y;
+                     op==OP_MUL ? x*y : op==OP_DIV ? x/y : pow(x, y);
     }
     return t;
 }
@@ -140,6 +161,7 @@ MlTensor *ml_sub(MlCtx *ctx, MlTensor *a, MlTensor *b){ return binary_op(ctx,a,b
 MlTensor *ml_mul(MlCtx *ctx, MlTensor *a, MlTensor *b){ return binary_op(ctx,a,b,OP_MUL); }
 MlTensor *ml_div(MlCtx *ctx, MlTensor *a, MlTensor *b){ return binary_op(ctx,a,b,OP_DIV); }
 MlTensor *ml_scale(MlCtx *ctx, MlTensor *a, double s){
+    if (!ctx || !a) return NULL;
     MlTensor *t = new_tensor(ctx, a->shape, a->ndim);
     t->op = OP_SCALE; t->in[0] = a; t->aux = s;
     for (int i = 0; i < t->numel; i++) t->data[i] = a->data[i]*s;
@@ -169,6 +191,7 @@ MlTensor *ml_transpose(MlCtx *ctx, MlTensor *a){
     return t;
 }
 static MlTensor *reduce_op(MlCtx *ctx, MlTensor *a, int op){
+    if (!ctx || !a) return NULL;
     int shape[1] = {1};
     MlTensor *t = new_tensor(ctx, shape, 1);
     t->op = op; t->in[0] = a;
@@ -179,18 +202,135 @@ static MlTensor *reduce_op(MlCtx *ctx, MlTensor *a, int op){
 MlTensor *ml_sum(MlCtx *ctx, MlTensor *a){ return reduce_op(ctx,a,OP_SUM); }
 MlTensor *ml_mean(MlCtx *ctx, MlTensor *a){ return reduce_op(ctx,a,OP_MEAN); }
 static MlTensor *unary_op(MlCtx *ctx, MlTensor *a, int op){
+    if (!ctx || !a) return NULL;
     MlTensor *t = new_tensor(ctx, a->shape, a->ndim);
     t->op = op; t->in[0] = a;
     for (int i = 0; i < t->numel; i++){
         double x = a->data[i];
         t->data[i] = op==OP_RELU ? (x>0?x:0) :
-                     op==OP_SIGMOID ? 1.0/(1.0+exp(-x)) : tanh(x);
+                     op==OP_SIGMOID ? 1.0/(1.0+exp(-x)) :
+                     op==OP_EXP ? exp(x) :
+                     op==OP_LOG ? log(x) :
+                     op==OP_SQRT ? sqrt(x) : tanh(x);
     }
     return t;
 }
 MlTensor *ml_relu(MlCtx *ctx, MlTensor *a){ return unary_op(ctx,a,OP_RELU); }
 MlTensor *ml_sigmoid(MlCtx *ctx, MlTensor *a){ return unary_op(ctx,a,OP_SIGMOID); }
 MlTensor *ml_tanh(MlCtx *ctx, MlTensor *a){ return unary_op(ctx,a,OP_TANH); }
+MlTensor *ml_exp(MlCtx *ctx, MlTensor *a){ return unary_op(ctx,a,OP_EXP); }
+MlTensor *ml_log(MlCtx *ctx, MlTensor *a){ return unary_op(ctx,a,OP_LOG); }
+MlTensor *ml_sqrt(MlCtx *ctx, MlTensor *a){ return unary_op(ctx,a,OP_SQRT); }
+MlTensor *ml_pow_scalar(MlCtx *ctx, MlTensor *a, double p){
+    if (!ctx || !a) return NULL;
+    MlTensor *t = new_tensor(ctx, a->shape, a->ndim);
+    t->op = OP_POW_SCALAR; t->in[0] = a; t->aux = p;
+    for (int i = 0; i < t->numel; i++) t->data[i] = pow(a->data[i], p);
+    return t;
+}
+MlTensor *ml_pow(MlCtx *ctx, MlTensor *a, MlTensor *b){
+    return binary_op(ctx, a, b, OP_POW);
+}
+
+/* Gather/scatter index mapping: output/update coords -> source/dest
+ * flat index in a tensor with `shape`, replacing coords[axis]. */
+static int mapped_index(const int *coords, const int *shape, int nd,
+                        int axis, int index_along_axis){
+    int strides[ML_MAX_DIMS]; strides_of(shape, nd, strides);
+    int idx = 0;
+    for (int i = 0; i < nd; i++)
+        idx += (i == axis ? index_along_axis : coords[i]) * strides[i];
+    return idx;
+}
+MlTensor *ml_gather(MlCtx *ctx, MlTensor *a, const int *indices, int n, int axis){
+    if (!ctx || !a || !indices || n <= 0) return NULL;
+    axis = normalize_axis(axis, a->ndim);
+    if (axis < 0) return NULL;
+    for (int i = 0; i < n; i++)
+        if (indices[i] < 0 || indices[i] >= a->shape[axis]) return NULL;
+    int shape[ML_MAX_DIMS];
+    memcpy(shape, a->shape, a->ndim*sizeof(int));
+    shape[axis] = n;
+    MlTensor *t = new_tensor(ctx, shape, a->ndim);
+    t->op = OP_GATHER; t->in[0] = a;
+    t->aux_int[0] = axis; t->aux_int[1] = n;
+    t->targets = malloc(n*sizeof(int));
+    memcpy(t->targets, indices, n*sizeof(int));
+    for (int i = 0; i < t->numel; i++){
+        int c[ML_MAX_DIMS]; unravel(i, shape, a->ndim, c);
+        t->data[i] = a->data[mapped_index(c, a->shape, a->ndim,
+                                          axis, indices[c[axis]])];
+    }
+    return t;
+}
+MlTensor *ml_scatter_add(MlCtx *ctx, MlTensor *base, const int *indices,
+                         MlTensor *updates, int axis){
+    if (!ctx || !base || !indices || !updates) return NULL;
+    if (updates->ndim != base->ndim) return NULL;
+    axis = normalize_axis(axis, base->ndim);
+    if (axis < 0) return NULL;
+    for (int i = 0; i < base->ndim; i++)
+        if (i != axis && updates->shape[i] != base->shape[i]) return NULL;
+    int n = updates->shape[axis];
+    if (n <= 0) return NULL;
+    for (int i = 0; i < n; i++)
+        if (indices[i] < 0 || indices[i] >= base->shape[axis]) return NULL;
+    MlTensor *t = new_tensor(ctx, base->shape, base->ndim);
+    t->op = OP_SCATTER_ADD; t->in[0] = base; t->in[1] = updates;
+    t->aux_int[0] = axis; t->aux_int[1] = n;
+    t->targets = malloc(n*sizeof(int));
+    memcpy(t->targets, indices, n*sizeof(int));
+    memcpy(t->data, base->data, base->numel*sizeof(double));
+    for (int i = 0; i < updates->numel; i++){
+        int c[ML_MAX_DIMS]; unravel(i, updates->shape, updates->ndim, c);
+        int dst = mapped_index(c, base->shape, base->ndim,
+                               axis, indices[c[axis]]);
+        t->data[dst] += updates->data[i];
+    }
+    return t;
+}
+static MlTensor *reduce_axis_op(MlCtx *ctx, MlTensor *a, int axis,
+                                int keepdim, int op){
+    if (!ctx || !a) return NULL;
+    axis = normalize_axis(axis, a->ndim);
+    if (axis < 0) return NULL;
+    int shape[ML_MAX_DIMS], nd;
+    if (keepdim){
+        nd = a->ndim;
+        memcpy(shape, a->shape, nd*sizeof(int));
+        shape[axis] = 1;
+    } else if (a->ndim == 1){
+        nd = 1; shape[0] = 1;
+    } else {
+        nd = a->ndim - 1;
+        for (int i = 0, j = 0; i < a->ndim; i++)
+            if (i != axis) shape[j++] = a->shape[i];
+    }
+    MlTensor *t = new_tensor(ctx, shape, nd);
+    t->op = op; t->in[0] = a;
+    t->aux_int[0] = axis; t->aux_int[1] = keepdim ? 1 : 0;
+    int ostrides[ML_MAX_DIMS]; strides_of(shape, nd, ostrides);
+    for (int i = 0; i < a->numel; i++){
+        int c[ML_MAX_DIMS]; unravel(i, a->shape, a->ndim, c);
+        int oc[ML_MAX_DIMS] = {0,0,0,0};
+        if (keepdim){
+            memcpy(oc, c, a->ndim*sizeof(int)); oc[axis] = 0;
+        } else if (a->ndim > 1){
+            for (int k = 0, j = 0; k < a->ndim; k++)
+                if (k != axis) oc[j++] = c[k];
+        }
+        t->data[flat_index(oc, ostrides, nd)] += a->data[i];
+    }
+    if (op == OP_MEAN_AXIS)
+        for (int i = 0; i < t->numel; i++) t->data[i] /= a->shape[axis];
+    return t;
+}
+MlTensor *ml_sum_axis(MlCtx *ctx, MlTensor *a, int axis, int keepdim){
+    return reduce_axis_op(ctx, a, axis, keepdim, OP_SUM_AXIS);
+}
+MlTensor *ml_mean_axis(MlCtx *ctx, MlTensor *a, int axis, int keepdim){
+    return reduce_axis_op(ctx, a, axis, keepdim, OP_MEAN_AXIS);
+}
 
 MlTensor *ml_softmax_cross_entropy(MlCtx *ctx, MlTensor *logits, const int *targets){
     int n = logits->shape[0], c = logits->shape[1];
@@ -466,7 +606,7 @@ static void backward_node(MlTensor *t){
         if (t->param)
             for (int i = 0; i < t->numel; i++) t->param->grad[i] += t->grad[i];
         break;
-    case OP_ADD: case OP_SUB: case OP_MUL: case OP_DIV: {
+    case OP_ADD: case OP_SUB: case OP_MUL: case OP_DIV: case OP_POW: {
         int nd = t->ndim;
         int sa[ML_MAX_DIMS], sb[ML_MAX_DIMS];
         aligned_strides(a, nd, sa); aligned_strides(b, nd, sb);
@@ -478,9 +618,11 @@ static void backward_node(MlTensor *t){
             for (int k = 0; k < nd; k++){ ia += c[k]*sa[k]; ib += c[k]*sb[k]; }
             double x = a->data[ia], y = b->data[ib], g = t->grad[i];
             ga[i] = t->op==OP_ADD ? g : t->op==OP_SUB ? g :
-                    t->op==OP_MUL ? g*y : g/y;
+                    t->op==OP_MUL ? g*y : t->op==OP_DIV ? g/y :
+                    (y==0.0 ? 0.0 : g*y*pow(x, y-1.0));
             gb[i] = t->op==OP_ADD ? g : t->op==OP_SUB ? -g :
-                    t->op==OP_MUL ? g*x : -g*x/(y*y);
+                    t->op==OP_MUL ? g*x : t->op==OP_DIV ? -g*x/(y*y) :
+                    g*pow(x, y)*log(x);
         }
         accum_broadcast_grad(a, t, ga);
         accum_broadcast_grad(b, t, gb);
@@ -525,6 +667,56 @@ static void backward_node(MlTensor *t){
             double s = t->data[i]; a->grad[i] += t->grad[i]*(1-s*s);
         }
         break;
+    case OP_EXP:
+        for (int i = 0; i < t->numel; i++) a->grad[i] += t->grad[i]*t->data[i];
+        break;
+    case OP_LOG:
+        for (int i = 0; i < t->numel; i++) a->grad[i] += t->grad[i]/a->data[i];
+        break;
+    case OP_SQRT:
+        for (int i = 0; i < t->numel; i++)
+            a->grad[i] += t->grad[i]*0.5/t->data[i];
+        break;
+    case OP_POW_SCALAR:
+        if (t->aux != 0.0)
+            for (int i = 0; i < t->numel; i++)
+                a->grad[i] += t->grad[i]*t->aux*pow(a->data[i], t->aux-1.0);
+        break;
+    case OP_GATHER: {
+        int axis = t->aux_int[0];
+        for (int i = 0; i < t->numel; i++){
+            int c[ML_MAX_DIMS]; unravel(i, t->shape, t->ndim, c);
+            int src = mapped_index(c, a->shape, a->ndim,
+                                   axis, t->targets[c[axis]]);
+            a->grad[src] += t->grad[i];   /* scatter-add: repeats accumulate */
+        }
+        break; }
+    case OP_SCATTER_ADD: {
+        int axis = t->aux_int[0];
+        for (int i = 0; i < t->numel; i++) a->grad[i] += t->grad[i];
+        for (int i = 0; i < b->numel; i++){
+            int c[ML_MAX_DIMS]; unravel(i, b->shape, b->ndim, c);
+            int dst = mapped_index(c, a->shape, a->ndim,
+                                   axis, t->targets[c[axis]]);
+            b->grad[i] += t->grad[dst];   /* gather from output grad */
+        }
+        break; }
+    case OP_SUM_AXIS: case OP_MEAN_AXIS: {
+        int axis = t->aux_int[0], keepdim = t->aux_int[1];
+        double scale = t->op==OP_MEAN_AXIS ? 1.0/a->shape[axis] : 1.0;
+        int ostrides[ML_MAX_DIMS]; strides_of(t->shape, t->ndim, ostrides);
+        for (int i = 0; i < a->numel; i++){
+            int c[ML_MAX_DIMS]; unravel(i, a->shape, a->ndim, c);
+            int oc[ML_MAX_DIMS] = {0,0,0,0};
+            if (keepdim){
+                memcpy(oc, c, a->ndim*sizeof(int)); oc[axis] = 0;
+            } else if (a->ndim > 1){
+                for (int k = 0, j = 0; k < a->ndim; k++)
+                    if (k != axis) oc[j++] = c[k];
+            }
+            a->grad[i] += t->grad[flat_index(oc, ostrides, t->ndim)]*scale;
+        }
+        break; }
     case OP_SOFTMAX_CE: {
         int n = a->shape[0], c = a->shape[1];
         for (int i = 0; i < n; i++){
