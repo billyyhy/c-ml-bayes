@@ -10,7 +10,48 @@ copied to contiguous float64/int32 at the boundary.
 import ctypes, os
 import numpy as np
 
-_lib = ctypes.CDLL(os.path.join(os.path.dirname(__file__), "..", "libml.so"))
+
+def _load_shared_lib(name, env_var):
+    """Find and load lib<name> shared library (.dll/.so/.dylib).
+
+    Search order: $<env_var> override, then the library root (where
+    `make` puts it), then CMake build dirs (build/, build/Release,
+    and the top-level ../../build/<lib>/ equivalents). On Windows
+    the DLL's directory is registered with os.add_dll_directory so
+    a libgomp-1.dll copied next to it resolves; if libgomp-1.dll
+    lives in the MSYS2 mingw64 bin dir instead, put that dir on
+    PATH or call os.add_dll_directory on it before importing.
+    """
+    import sys
+    from pathlib import Path
+    override = os.environ.get(env_var)
+    root = Path(__file__).resolve().parent.parent
+    if sys.platform.startswith("win"):
+        exts = [".dll", ".so", ".dylib"]
+    elif sys.platform == "darwin":
+        exts = [".dylib", ".so", ".dll"]
+    else:
+        exts = [".so", ".dylib", ".dll"]
+    dirs = [root, root / "build", root / "build" / "Release",
+            root / "build" / "Debug",
+            root.parent / "build" / root.name,
+            root.parent / "build" / root.name / "Release",
+            root.parent / "build" / root.name / "Debug"]
+    candidates = ([Path(override)] if override else
+                  [d / f"lib{name}{e}" for d in dirs for e in exts])
+    for cand in candidates:
+        if cand.is_file():
+            if sys.platform.startswith("win") and \
+                    hasattr(os, "add_dll_directory"):
+                os.add_dll_directory(str(cand.resolve().parent))
+            return ctypes.CDLL(str(cand)), str(cand)
+    raise OSError(
+        f"lib{name} shared library not found; build it first "
+        f"(make -C {root.name} / cmake --build build) or set "
+        f"{env_var}. Searched: " +
+        ", ".join(str(c) for c in candidates))
+
+_lib, _lib_path = _load_shared_lib("ml", "LIBML_SO")
 DP = ctypes.POINTER(ctypes.c_double)
 IP = ctypes.POINTER(ctypes.c_int)
 VP = ctypes.c_void_p

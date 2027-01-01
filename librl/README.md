@@ -149,6 +149,57 @@ double eval = rl_sac_train(&env,&cfg,&rng,&st);
   bootstrapping is genuinely hard for these methods at this scale.
   The shipped damped LQR is the verified configuration.
 
+## Python binding
+
+`python/librl.py` (ctypes + numpy) binds the whole public API:
+bandits, MDP dynamic programming, tabular TD, the built-in envs
+(gridworld/chain tabular, CartPole/one-hot gridworld generic,
+Pendulum/LQR continuous), the GAE/PPO/SAC helpers, `lqr_optimal`,
+and all six deep trainers. It loads `librl.dll`/`.so`/`.dylib` from
+the directory above `python/` (override with `LIBRL_SO`; on Windows
+the folder is registered via `os.add_dll_directory`). Every C
+function is declared with `argtypes`/`restype` and opaque handles
+are `c_void_p`, so no pointer is ever truncated by ctypes.
+
+```python
+import sys; sys.path.insert(0, "python")
+import librl as rl
+
+b = rl.Bandit("thompson", k=5)
+regret = b.run_bernoulli([0.1, 0.3, 0.5, 0.7, 0.9], 2000, seed=1000)
+
+mdp = rl.Mdp.gridworld(4, 4, slip=0.1, gamma=0.99)   # or Mdp.from_arrays(P, R)
+V, policy = mdp.value_iteration()
+
+env = rl.TabEnv.gridworld(4, 4)
+Q, tail_return = rl.q_learning(env, episodes=30000, seed=42)
+
+stats = rl.train_ppo("cartpole", seed=200)   # eval_return 200.0
+stats = rl.train_sac("pendulum", seed=400)   # eval_return ~-154
+```
+
+Trainer defaults are exactly the verified C-test configs above
+(including per-env `obs_scale` and the LQR variants); any config
+field can be overridden by keyword, e.g.
+`rl.train_dqn(seed=100, total_steps=60000)`. Trainers return a
+stats dict (`eval_return`, `train_first`/`train_last`, `episodes`,
+`steps`, plus PPO `approx_kl`/`clip_frac` and SAC
+`alpha`/`entropy`). `tests/test_python.py` (run by `make test`)
+reproduces the C numbers under the same seeds/protocol: bandit
+regret means identical to the C test (eps 115.9, UCB 18.4, Thompson
+16.0, softmax 98.4), VI V=20 analytic, PI=VI on the stochastic
+gridworld, Q-learning greedy-optimal 15/15, PPO CartPole eval
+200.0, SAC Pendulum eval -153.9 (seed 400); DQN/A2C/DDPG/TD3 get
+shortened smoke runs there — their full multi-seed quality numbers
+are the C tests' above, not re-asserted in Python.
+
+Scope limits (deliberate): only the built-in environments — custom
+Python envs are not exposed, because the C trainers take C
+function-pointer envs and a ctypes callback env would put Python in
+the inner training loop; and there is no trained-policy handle or
+checkpointing, because the C API itself trains and evaluates in one
+call and returns stats only. The internal MLP is likewise unbound.
+
 ## Roadmap
 
 - Model-based methods, offline RL evaluation, prioritized replay.
@@ -169,3 +220,13 @@ assumes Bernoulli rewards. No prioritized replay, dueling heads, or
 n-step DQN returns yet. RL on non-stationary real systems (e.g.
 markets) violates the MDP assumptions these methods rely on —
 research use only, no live-trading claims.
+
+## Windows / CMake (untested on Windows)
+
+The Makefile detects Windows/MinGW (`$(OS)`/uname) and builds
+`librl.dll` + `.exe` tests without `-lm`; macOS gets `.dylib`,
+Linux is unchanged. A `CMakeLists.txt` (standalone or via the
+top-level c-ml-bayes one) covers MinGW/MSVC/Linux: C11, optional
+OpenMP (`-DCML_OPENMP=OFF` for serial), tests via CTest. Windows
+has **not been tested yet** (no Windows CI); MSYS2/MinGW is the
+intended route — see the top-level README "Windows" section. No OpenMP in this library, so no `libgomp-1.dll` dependency. The Python binding searches `.dll`/`.so`/`.dylib` and registers the DLL folder via `os.add_dll_directory`.

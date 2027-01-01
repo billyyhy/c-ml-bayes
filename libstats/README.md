@@ -28,7 +28,7 @@ result struct is zeroed. Results with heap arrays (`km_result`,
 
 ```sh
 make        # libstats.a, libstats.so, test binaries
-make test   # hand-computed examples + fixed-seed simulation recovery
+make test   # C hand/simulation checks + Python binding tests
 ```
 
 Compiled with `-O3 -march=native -Wall -Wextra`, zero warnings. The test
@@ -90,6 +90,54 @@ printf("beta[0] = %.3f, HR = %.3f, p = %.3g\n",
 double s = cox_predict_survival(&cx, x_profile, 1000.0);
 cox_free(&cx);
 ```
+
+## Python binding
+
+`python/libstats.py` is a ctypes binding covering the full public
+API (Kaplan-Meier, log-rank, Cox PH, Weibull/lognormal MLE,
+reliability/hazard/mean/median, KM-RMST and Cox-coefficient
+bootstrap, special functions). Requires NumPy. `km_fit` / `cox_fit`
+return result objects whose NumPy attributes are copies (the C
+struct is held for `survival_at` / `predict_survival` etc.; call
+`.close()` or use a `with` block to free it deterministically).
+Other fits return dicts. Build the shared library first (`make`),
+then:
+
+```python
+import sys
+sys.path.insert(0, "python")   # or copy libstats.py next to your script
+import libstats
+
+km = libstats.km_fit(times, events)            # km.survival, km.ci_lower, ...
+print(km.median(), km.restricted_mean(2000.0), km.survival_at(1000.0))
+km.close()
+
+r = libstats.logrank_test(times, events, groups)   # dict(chi2, p_value, ...)
+
+cx = libstats.cox_fit(times, events, X)        # X: (n, p) or (n,)
+print(cx.beta, cx.hazard_ratio, cx.p_value)
+print(cx.predict_survival(x_profile, 1000.0))
+cx.close()
+
+w = libstats.weibull_fit(times, events)        # dict(shape, scale, se_*, aic, ...)
+print(libstats.weibull_mean(w["shape"], w["scale"]),
+      libstats.weibull_reliability(1000.0, w["shape"], w["scale"]))
+
+b = libstats.bootstrap_cox_coef(times, events, X, reps=400, seed=1)
+# b: dict(reps, se, ci_lo, ci_hi, n_failed, status) -- report n_failed
+```
+
+The loader searches the library directory for `libstats.dll` /
+`libstats.so` / `libstats.dylib` (platform-preferred first; on
+Windows it registers the directory with `os.add_dll_directory`),
+and `LIBSTATS_SO=/path/to/lib` overrides. Every C function is
+declared with `argtypes`/`restype` and heap pointers inside result
+structs are `c_void_p`. Errors raise `ValueError` carrying the
+`ls_strerror` message (bootstrap `LS_ERR_NO_CONVERGE` still returns
+its dict, with NaN SE/CI and `status` set). `make test` also runs
+`tests/test_python.py`: hand-computed KM/log-rank values to 1e-9,
+known R(t)/h(t)/mean values, and Weibull/lognormal/Cox recovery
+(true HR = 2) at the C test settings.
 
 ## Bootstrap + multithreading
 
@@ -196,4 +244,16 @@ src/parametric.c     Weibull/lognormal censored MLE (BFGS), R(t)/h(t)/mean
 src/bootstrap.c      KM RMST / Cox bootstrap (internal splitmix64, OpenMP)
 tests/test_libstats.c
 tests/test_bootstrap.c
+python/libstats.py    ctypes binding (NumPy in/out)
+tests/test_python.py
 ```
+
+## Windows / CMake (untested on Windows)
+
+The Makefile detects Windows/MinGW (`$(OS)`/uname) and builds
+`libstats.dll` + `.exe` tests without `-lm`; macOS gets `.dylib`,
+Linux is unchanged. A `CMakeLists.txt` (standalone or via the
+top-level c-ml-bayes one) covers MinGW/MSVC/Linux: C11, optional
+OpenMP (`-DCML_OPENMP=OFF` for serial), tests via CTest. Windows
+has **not been tested yet** (no Windows CI); MSYS2/MinGW is the
+intended route — see the top-level README "Windows" section. The Python binding searches `.dll`/`.so`/`.dylib` and registers the DLL folder via `os.add_dll_directory`; an OpenMP build's DLL needs `libgomp-1.dll` findable (next to the DLL or MSYS2 bin on `PATH`), `OPENMP=0` drops it.

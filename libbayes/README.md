@@ -205,3 +205,13 @@ positional init 零填=0；threads 數 cap 喺 chains／reps 數）：
   1.5x、4 threads 無再快（0.93s/0.62s/0.68s），即呢部 VM 實際並行
   吞吐約 1.5–2 cores，唔係 code 串行化；喺真 4 cores 機器預期接近
   chains 數上限（扣 warmup 唔平衡尾段）。
+
+## Windows / CMake (untested on Windows)
+
+The Makefile detects Windows/MinGW (`$(OS)`/uname) and builds
+`libbayes.dll` + `.exe` tests without `-lm`; macOS gets `.dylib`,
+Linux is unchanged. A `CMakeLists.txt` (standalone or via the
+top-level c-ml-bayes one) covers MinGW/MSVC/Linux: C11, optional
+OpenMP (`-DCML_OPENMP=OFF` for serial), tests via CTest. Windows
+has **not been tested yet** (no Windows CI); MSYS2/MinGW is the
+intended route — see the top-level README "Windows" section. Fast-math stays on `src/models_batch.c` only (`/fp:fast` under MSVC; that file uses C99 `restrict`, a possible MSVC blocker). The Python binding searches `.dll`/`.so`/`.dylib`, registers the DLL folder via `os.add_dll_directory`, and an OpenMP build needs `libgomp-1.dll` findable (next to the DLL or MSYS2 bin on `PATH`).

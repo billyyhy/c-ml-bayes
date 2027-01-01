@@ -93,3 +93,13 @@ box/scatter/grouped bar/line/diverging heatmap/density).
 - No date axis (plot day index and label manually), no twin axes,
   no contour/3D, heatmap is the only matrix view.
 - Box plot is the simplified Tukey form; no notches/violin.
+
+## Windows / CMake (untested on Windows)
+
+The Makefile detects Windows/MinGW (`$(OS)`/uname) and builds
+`libplot.dll` + `.exe` tests without `-lm`; macOS gets `.dylib`,
+Linux is unchanged. A `CMakeLists.txt` (standalone or via the
+top-level c-ml-bayes one) covers MinGW/MSVC/Linux: C11, optional
+OpenMP (`-DCML_OPENMP=OFF` for serial), tests via CTest. Windows
+has **not been tested yet** (no Windows CI); MSYS2/MinGW is the
+intended route — see the top-level README "Windows" section. No OpenMP. The shared library is opt-in (`make libplot.dll` / `.so` / `.dylib`); `all` still builds only the static library, tests and examples, as before.

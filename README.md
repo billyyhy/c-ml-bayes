@@ -18,8 +18,8 @@ Origin: scalar-autodiff HMC, 133 s in Python vs 0.325 s in C.
 | [`libml/`](libml/) | Tensor autodiff, NN/conv/attention/RNN/transformer; classical ML; histogram GBM (GOSS/EFB/ONNX); HPO | Yes |
 | [`librl/`](librl/) | Bandits, DP, TD, DQN/A2C/PPO, DDPG/TD3/SAC | Not yet |
 | [`libquant/`](libquant/) | Options (exotic, SVI, Heston/Merton/VG, Fourier COS/Carr-Madan); no-lookahead backtest; algo core (Almgren-Chriss, Avellaneda-Stoikov, Kelly, VaR/ES) | Yes |
-| [`libts/`](libts/) | AR/ARMA, GARCH, Kalman, ADF, forecast intervals, block bootstrap | Not yet |
-| [`libstats/`](libstats/) | Kaplan–Meier, log-rank, Cox PH, censored MLE, bootstrap | Not yet |
+| [`libts/`](libts/) | AR/ARMA, GARCH, Kalman, ADF, forecast intervals, block bootstrap | Yes |
+| [`libstats/`](libstats/) | Kaplan–Meier, log-rank, Cox PH, censored MLE, bootstrap | Yes |
 | [`libplot/`](libplot/) | SVG plots, journal palettes, KDE, heatmaps, multi-panel | C API |
 
 ![libplot journal-style panels](libplot/examples/journal_panels.svg)
@@ -57,6 +57,42 @@ from bayes import nuts_sample
 res = nuts_sample(lambda th: (-0.5 * float(th @ th), -th), dim=3)
 print(res["draws"].reshape(-1, 3).mean(axis=0), res["rhat"], res["ess"])
 ```
+
+## Windows (untested)
+
+**Not yet tested on Windows** — no Windows/MinGW machine in CI; the
+build files detect the platform and the steps below are the intended
+route, but treat the first run as a porting exercise and report
+breakage. Recommended: MSYS2/MinGW-w64 (GCC), which keeps `-fopenmp`
+and the Makefiles working as on Linux:
+
+```sh
+# MSYS2 UCRT64 shell: pacman -S mingw-w64-ucrt-x86_64-gcc make python numpy
+make -C libbayes test PYTHON=python   # .dll + .exe, no -lm
+make -C libquant test PYTHON=python   # ... and so on per library
+```
+
+CMake (MinGW or MSVC) from the repo root:
+
+```sh
+cmake -S . -B build -G "MinGW Makefiles"   # or Visual Studio generator
+cmake --build build --config Release
+ctest --test-dir build -C Release
+```
+
+MSVC caveats: its OpenMP is 2.0 only (the pragmas used here are
+2.0-compatible: `parallel for`/`schedule(dynamic)`/`num_threads`/
+`if`/`reduction`-free loops), fast-math maps to `/fp:fast` on the
+same two batch files, and there is no VLA/POSIX-header use — but
+`libquant/src/fourier.c` includes `<complex.h>`, which MSVC lacks,
+and the batch files use C99 `restrict`, so MSVC is expected to fail
+on libquant (and possibly the batch files) until those are ported;
+MinGW is the supported Windows route. Python/ctypes: the bindings
+search `.dll`/`.so`/`.dylib` and call `os.add_dll_directory` on the
+DLL's folder; an OpenMP build also needs `libgomp-1.dll` findable —
+copy it next to the library DLL, put the MSYS2 `mingw64\bin` (or
+`ucrt64\bin`) on `PATH`, or build `OPENMP=0` / `-DCML_OPENMP=OFF`
+to drop the dependency.
 
 ## Evidence (one line each; details in library READMEs)
 

@@ -303,3 +303,13 @@ bias, which is documented per function.
   dicts (raw C is ~0.22 ms for 5000×10 monthly equal-weight vs ~1.0 ms
   end-to-end with 2390 trades on the benchmark VM).
 - Research tool: backtest results are not live-trading evidence.
+
+## Windows / CMake (untested on Windows)
+
+The Makefile detects Windows/MinGW (`$(OS)`/uname) and builds
+`libquant.dll` + `.exe` tests without `-lm`; macOS gets `.dylib`,
+Linux is unchanged. A `CMakeLists.txt` (standalone or via the
+top-level c-ml-bayes one) covers MinGW/MSVC/Linux: C11, optional
+OpenMP (`-DCML_OPENMP=OFF` for serial), tests via CTest. Windows
+has **not been tested yet** (no Windows CI); MSYS2/MinGW is the
+intended route — see the top-level README "Windows" section. Fast-math stays on `src/options_batch.c` only (`/fp:fast` under MSVC). MSVC is expected to fail here: `src/fourier.c` includes `<complex.h>` (absent in MSVC) and `options_batch.c` uses C99 `restrict` — use MinGW. The Python binding searches `.dll`/`.so`/`.dylib` (incl. `libquant_tearsheet`), registers the DLL folder via `os.add_dll_directory`, and an OpenMP build needs `libgomp-1.dll` findable (next to the DLL or MSYS2 bin on `PATH`).

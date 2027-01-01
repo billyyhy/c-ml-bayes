@@ -8,7 +8,7 @@ inference (`libbayes`) and machine learning (`libml`).
 
 ```sh
 make        # libts.a, libts.so, test binaries
-make test   # simulation-based test suite (fixed seeds, ~10 s)
+make test   # C simulation suite + Python binding tests (fixed seeds)
 ```
 
 ## What's inside
@@ -76,6 +76,45 @@ int main(void)
 ```
 
 Compile with `gcc -O3 -Iinclude example.c libts.a -lm`.
+
+## Python binding
+
+`python/libts.py` is a ctypes binding covering the full public API
+(ACF/PACF, AR Yule-Walker/OLS, ARMA CSS, GARCH fit/loglik/forecast,
+Kalman filter/smoother/fit/forecast, ADF, forecast intervals, block
+bootstrap, OLS, simulation RNG). Requires NumPy; inputs/outputs are
+NumPy arrays and fitted models are plain dicts that can be passed
+back to the forecast functions (hand-built dicts work too). Build the
+shared library first (`make`), then:
+
+```python
+import sys
+sys.path.insert(0, "python")   # or copy libts.py next to your script
+import libts
+
+m = libts.arma_css(y, 1, 1)                    # dict(phi, theta, mean, sigma2, ...)
+mean, var = libts.arma_forecast(y, m, 5)
+lo, hi = libts.forecast_interval(mean, var, 0.95)
+
+g = libts.garch_fit(returns)                   # dict(omega, alpha, beta, loglik, ...)
+ll, sigma2 = libts.garch_loglik(returns, g["mean"], g["omega"],
+                                g["alpha"], g["beta"], return_sigma2=True)
+
+a = libts.adf(y)                               # dict(stat, crit=[1%,5%,10%], ...)
+km = libts.kalman_fit(y, trend=False)          # local level; trend=True for LLT
+sm = libts.kalman_smooth(y, km)                # dict(a_smooth, p_smooth)
+b = libts.block_bootstrap_mean(y, block_len=20, reps=2000, seed=1)
+# b: dict(reps, se, ci_lo, ci_hi, mean); bitwise thread-count invariant
+```
+
+The loader searches the library directory for `libts.dll` /
+`libts.so` / `libts.dylib` (platform-preferred first; on Windows it
+registers the directory with `os.add_dll_directory`), and
+`LIBTS_SO=/path/to/lib` overrides. Every C function is declared with
+`argtypes`/`restype`. `make test` also runs `tests/test_python.py`,
+which checks hand values (ACF, AR(1) forecast, intervals) and
+parameter recovery at the C test settings (ARMA(1,1), GARCH(1,1),
+Kalman local level, ADF, block bootstrap).
 
 ## Moving block bootstrap + multithreading
 
@@ -217,4 +256,16 @@ tests/test_acf_arma.c
 tests/test_garch_kalman.c
 tests/test_adf_forecast.c
 tests/test_bootstrap.c
+python/libts.py               ctypes binding (NumPy in/out)
+tests/test_python.py
 ```
+
+## Windows / CMake (untested on Windows)
+
+The Makefile detects Windows/MinGW (`$(OS)`/uname) and builds
+`libts.dll` + `.exe` tests without `-lm`; macOS gets `.dylib`,
+Linux is unchanged. A `CMakeLists.txt` (standalone or via the
+top-level c-ml-bayes one) covers MinGW/MSVC/Linux: C11, optional
+OpenMP (`-DCML_OPENMP=OFF` for serial), tests via CTest. Windows
+has **not been tested yet** (no Windows CI); MSYS2/MinGW is the
+intended route — see the top-level README "Windows" section. The Python binding searches `.dll`/`.so`/`.dylib` and registers the DLL folder via `os.add_dll_directory`; an OpenMP build's DLL needs `libgomp-1.dll` findable (next to the DLL or MSYS2 bin on `PATH`), `OPENMP=0` drops it.

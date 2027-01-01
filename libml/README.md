@@ -397,3 +397,13 @@ all-reduce + 容錯嘅工程量同收益唔成比例，仲會引入結果唔可�
     import libml
     rf = libml.RandomForestClassifier(n_estimators=200).fit(X, y)
     print(rf.score(X_test, y_test), rf.oob_score_)
+
+## Windows / CMake (untested on Windows)
+
+The Makefile detects Windows/MinGW (`$(OS)`/uname) and builds
+`libml.dll` + `.exe` tests without `-lm`; macOS gets `.dylib`,
+Linux is unchanged. A `CMakeLists.txt` (standalone or via the
+top-level c-ml-bayes one) covers MinGW/MSVC/Linux: C11, optional
+OpenMP (`-DCML_OPENMP=OFF` for serial), tests via CTest. Windows
+has **not been tested yet** (no Windows CI); MSYS2/MinGW is the
+intended route — see the top-level README "Windows" section. The Python binding searches `.dll`/`.so`/`.dylib`, registers the DLL folder via `os.add_dll_directory`, and an OpenMP build needs `libgomp-1.dll` findable (next to the DLL or MSYS2 bin on `PATH`). Its Python test also loads libbayes, so build that first.

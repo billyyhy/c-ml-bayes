@@ -1,0 +1,216 @@
+import sys, os
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "python"))
+import numpy as np
+import librl as rl
+
+fails = 0
+def check(name, cond):
+    global fails
+    print(f"{name:<46} {'PASS' if cond else 'FAIL'}")
+    if not cond: fails += 1
+
+# --- bandits: same protocol/seeds as tests/test_rl.c, so the regret
+# means must reproduce the C numbers (eps 115.9, UCB 18.4,
+# Thompson 16.0, softmax 98.4 over 2000 pulls, 60 seeds) ---
+p = [0.1, 0.3, 0.5, 0.7, 0.9]
+reg = {}
+for kind in ("eps_greedy", "ucb1", "thompson", "softmax"):
+    total = 0.0
+    for seed in range(60):
+        b = rl.Bandit(kind, 5)
+        total += b.run_bernoulli(p, 2000, seed=1000 + seed) / 60
+        b.close()
+    reg[kind] = total
+print("regret eps=%.1f ucb=%.1f thompson=%.1f softmax=%.1f"
+      % (reg["eps_greedy"], reg["ucb1"], reg["thompson"], reg["softmax"]))
+check("bandit regret = C values", abs(reg["eps_greedy"] - 115.9) < 0.15
+      and abs(reg["ucb1"] - 18.4) < 0.15
+      and abs(reg["thompson"] - 16.0) < 0.15
+      and abs(reg["softmax"] - 98.4) < 0.15)
+check("Thompson/UCB regret < eps-greedy",
+      reg["thompson"] < reg["eps_greedy"] and reg["ucb1"] < reg["eps_greedy"])
+
+# manual select/update path
+b = rl.Bandit("eps_greedy", 3, param=0.0)
+rng = rl.Rng(1)
+for _ in range(50):
+    arm = b.select(rng)
+    b.update(arm, 1.0 if arm == 2 else 0.0)
+check("bandit counts sum to t", b.counts.sum() == b.t == 50)
+b.close()
+
+# --- DP analytic: 1 state, self-loop r=1/2, gamma=.9 => V*=20 ---
+m = rl.Mdp(1, 2, gamma=0.9)
+m.set(0, 0, 0, 1.0, 1.0); m.set(0, 1, 0, 1.0, 2.0)
+V, pol = m.value_iteration(tol=1e-12)
+check("VI analytic V=20", abs(V[0] - 20.0) < 1e-8 and pol[0] == 1)
+check("Bellman residual ~0", m.bellman_residual(V) < 1e-8)
+V2, pol2 = m.policy_iteration()
+check("PI = VI (analytic)", abs(V2[0] - V[0]) < 1e-8 and pol2[0] == pol[0])
+check("linear eval V=10 for r=1 policy",
+      abs(m.policy_eval([0])[0] - 10.0) < 1e-10)
+check("iterative eval = linear eval",
+      abs(m.policy_eval([0], method="iter", tol=1e-12)[0] - 10.0) < 1e-8)
+m.close()
+
+# from_arrays round-trip of the same MDP
+P = np.zeros((1, 2, 1)); P[0, :, 0] = 1.0
+m = rl.Mdp.from_arrays(P, [[1.0, 2.0]], gamma=0.9)
+check("from_arrays VI V=20", abs(m.value_iteration()[0][0] - 20.0) < 1e-8)
+check("P/R copies", m.P.shape == (1, 2, 1) and m.R[0, 1] == 2.0)
+m.close()
+
+# --- DP gridworld: PI vs VI, stochastic (C: V[start]=-6.39) ---
+g = rl.Mdp.gridworld(4, 4, slip=0.1, gamma=0.99)
+Vg, _ = g.value_iteration(tol=1e-12)
+Vg2, _ = g.policy_iteration()
+print("gridworld V[start]=%.3f PI-VI maxdiff=%.2e"
+      % (Vg[12], np.abs(Vg - Vg2).max()))
+check("PI = VI on stochastic gridworld", np.abs(Vg - Vg2).max() < 1e-8)
+check("gridworld V[start] in (-8,-4)", -8 < Vg[12] < -4)
+g.close()
+
+# --- Q-learning converges to DP optimum (4x4 deterministic, seed 42) ---
+gd = rl.Mdp.gridworld(4, 4, gamma=0.99)
+Vd, _ = gd.value_iteration(tol=1e-12)
+env = rl.TabEnv.gridworld(4, 4)
+Q, tail = rl.q_learning(env, alpha=0.2, gamma=0.99, eps0=1.0, eps1=0.01,
+                        episodes=30000, max_steps=100, seed=42)
+qerr = np.abs(Q.max(axis=1)[:15] - Vd[:15]).max()
+agree = sum(gd.q(Vd, s, int(np.argmax(Q[s]))) > Vd[s] - 1e-9
+            for s in range(15))
+print("Q-learning tail=%.2f max|Q*-V*|=%.3f optimal-action %d/15"
+      % (tail, qerr, agree))
+check("Q-learning max Q error < 0.35", qerr < 0.35)
+check("Q-learning greedy optimal >=14/15", agree >= 14)
+check("Q-learning tail return >= -7", tail >= -7)
+env.close(); gd.close()
+
+# Expected SARSA + SARSA(lambda) smoke (same config as C test)
+for name, fn in (("expected_sarsa", rl.expected_sarsa),
+                 ("sarsa_lambda", rl.sarsa_lambda)):
+    env = rl.TabEnv.gridworld(4, 4)
+    _, tail = fn(env, episodes=30000, seed=7)
+    print("%s tail=%.2f" % (name, tail))
+    check("%s learns (return>=-7)" % name, tail >= -7)
+    env.close()
+
+# --- prediction on chain vs exact linear solve ---
+ch = rl.Mdp.chain(10, slip=0.1, gamma=0.95)
+right = np.ones(10, dtype=int)
+Vt = ch.policy_eval(right)
+for name, fn, kw in (("TD(0)", rl.td0_eval, {}),
+                     ("n-step4", rl.nstep_td_eval, {"n": 4}),
+                     ("TD(lambda=0)", rl.td_lambda_eval, {"lambda_": 0.0}),
+                     ("TD(lambda=1)", rl.td_lambda_eval, {"lambda_": 1.0})):
+    env = rl.TabEnv.chain(10, slip=0.1)
+    Vp, _ = fn(env, right, alpha=0.05, gamma=0.95, episodes=20000,
+               max_steps=200, seed=99, **kw)
+    err = np.abs(Vp[:9] - Vt[:9]).max()
+    print("prediction %s max err=%.3f" % (name, err))
+    check("%s prediction err < 0.25" % name, err < 0.25)
+    env.close()
+ch.close()
+
+# --- env stepping: generic one-hot gridworld, optimal path 6 steps ---
+env = rl.Env.gridworld(4, 4)
+rng = rl.Rng(1)
+obs = env.reset(rng)
+done, steps, tot = False, 0, 0.0
+while not done and steps < 50:
+    s = int(np.argmax(obs))
+    obs, r, done = env.step(1 if s % 4 < 3 else 0, rng)  # right, then up
+    tot += r; steps += 1
+check("generic env reaches goal in 6 steps",
+      done and steps == 6 and tot == -6)
+env.close()
+
+# CartPole random policy ~22 (C test protocol, seed 7)
+env = rl.Env.cartpole()
+rng = rl.Rng(7)
+tot = 0.0
+for _ in range(50):
+    env.reset(rng); done, steps = False, 0
+    while not done and steps < 200:
+        _, r, done = env.step(rng.randint(2), rng)
+        tot += r; steps += 1
+print("cartpole random policy mean return %.1f" % (tot / 50))
+check("cartpole random ~22", 10 < tot / 50 < 40)
+env.close()
+
+# Pendulum random policy ~-1257; LQR optimal K / return (analytic)
+K, Pmat = rl.lqr_optimal(1.0)
+print("DARE K=[%.4f %.4f]" % (K[0], K[1]))
+check("DARE K known", abs(K[0] - 0.6023) < 1e-3 and abs(K[1] - 1.3035) < 1e-3)
+env = rl.CEnv.lqr()
+rng = rl.Rng(999)
+tot = 0.0
+for _ in range(500):
+    obs = env.reset(rng); done = False
+    for _ in range(100):
+        if done: break
+        obs, r, done = env.step([-(K @ obs)], rng)
+        tot += r
+print("LQR optimal policy mean return %.2f" % (tot / 500))
+check("LQR optimal return ~-5.14", -5.6 < tot / 500 < -4.7)
+env.close()
+env = rl.CEnv.pendulum()
+rng = rl.Rng(999)
+tot = 0.0
+for _ in range(200):
+    env.reset(rng)
+    for _ in range(200):
+        _, r, _ = env.step([-2 + 4 * rng.uniform()], rng)
+        tot += r
+print("pendulum random mean return %.1f" % (tot / 200))
+check("pendulum random ~-1257", -1400 < tot / 200 < -1100)
+env.close()
+
+# --- GAE / PPO helpers vs hand-computed values ---
+adv, ret = rl.gae([1, 1, 1], [0, 0, 0], [0, 0, 0],
+                  last_value=0.0, gamma=1.0, lambda_=1.0)
+check("GAE lambda=1 hand-computed", np.allclose(adv, [3, 2, 1]))
+adv, _ = rl.gae([1, 1, 1], [0, 0, 0], [0, 1, 0],
+                last_value=0.0, gamma=1.0, lambda_=1.0)
+check("GAE terminal cut", abs(adv[1] - 1) < 1e-12 and abs(adv[0] - 2) < 1e-12)
+check("PPO surrogate clipped",
+      abs(rl.ppo_clipped_surrogate(1.5, 2.0, 0.2) - 2.4) < 1e-12
+      and abs(rl.ppo_clipped_surrogate(0.5, 2.0, 0.2) - 1.0) < 1e-12)
+check("approx KL at logratio 0", abs(rl.ppo_approx_kl(0.0)) < 1e-15)
+lp, act = rl.squashed_gaussian_logprob([0.3], [-0.5], [0.0])
+expect = 0.5 - 0.9189385332046727 - np.log(1 - np.tanh(0.3) ** 2)
+check("SAC logprob closed form",
+      abs(lp - expect) < 1e-12 and abs(act[0] - np.tanh(0.3)) < 1e-15)
+
+# --- deep trainers: verified configs, one seed each (PPO/SAC are the
+# reliable solvers; DQN/A2C/DDPG/TD3 get shortened smoke runs that
+# only assert the API returns finite stats -- full multi-seed quality
+# numbers live in the C tests / README) ---
+st = rl.train_ppo("cartpole", seed=200)
+print("PPO cartpole eval %.1f kl %.4f clip %.3f"
+      % (st["eval_return"], st["approx_kl"], st["clip_frac"]))
+check("PPO solves CartPole (eval>=195)", st["eval_return"] >= 195)
+
+st = rl.train_sac("pendulum", seed=400)
+print("SAC pendulum eval %.1f alpha %.3f entropy %.2f"
+      % (st["eval_return"], st["alpha"], st["entropy"]))
+check("SAC pendulum eval >-200", st["eval_return"] > -200)
+check("SAC auto-alpha shrinks from 0.2", st["alpha"] < 0.1)
+
+for name, fn, kw in (
+        ("DQN", rl.train_dqn,
+         dict(seed=100, total_steps=6000, warmup=500, eval_episodes=20)),
+        ("A2C", rl.train_a2c,
+         dict(seed=300, total_steps=8192, eval_episodes=20)),
+        ("DDPG", rl.train_ddpg,
+         dict(seed=400, total_steps=2000, warmup=300, eval_episodes=20)),
+        ("TD3", rl.train_td3,
+         dict(seed=400, total_steps=2000, warmup=300, eval_episodes=20))):
+    st = fn(**kw)
+    print("%s smoke eval %.1f steps %d" % (name, st["eval_return"],
+                                           st["steps"]))
+    check("%s smoke finite stats" % name,
+          np.isfinite(st["eval_return"]) and st["steps"] > 0)
+
+print("\n%d FAILURES" % fails if fails else "\nALL PASS")
+sys.exit(1 if fails else 0)

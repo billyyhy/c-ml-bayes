@@ -1,7 +1,8 @@
 """Python binding for libquant (ctypes).
 
-Requires numpy (assumed available).  Loads ../libquant.so relative to this
-file; override with the LIBQUANT_SO environment variable.  Research only:
+Requires numpy (assumed available).  Loads the libquant shared library (.dll/.so/.dylib)
+from the library root or a CMake build dir; override with the
+LIBQUANT_SO environment variable.  Research only:
 paper/backtest use, no broker connection, no orders.
 
 Quick start:
@@ -20,9 +21,48 @@ from pathlib import Path
 
 import numpy as np
 
-_lib_path = os.environ.get(
-    "LIBQUANT_SO", str(Path(__file__).resolve().parent.parent / "libquant.so"))
-_lib = ctypes.CDLL(_lib_path)
+
+def _load_shared_lib(name, env_var, extra_dirs=()):
+    """Find and load lib<name> shared library (.dll/.so/.dylib).
+
+    Search order: $<env_var> override, then the library root (where
+    `make` puts it), then CMake build dirs (build/, build/Release,
+    and the top-level ../../build/<lib>/ equivalents). On Windows
+    the DLL's directory is registered with os.add_dll_directory so
+    a libgomp-1.dll copied next to it resolves; if libgomp-1.dll
+    lives in the MSYS2 mingw64 bin dir instead, put that dir on
+    PATH or call os.add_dll_directory on it before importing.
+    """
+    import sys
+    from pathlib import Path
+    override = os.environ.get(env_var)
+    root = Path(__file__).resolve().parent.parent
+    if sys.platform.startswith("win"):
+        exts = [".dll", ".so", ".dylib"]
+    elif sys.platform == "darwin":
+        exts = [".dylib", ".so", ".dll"]
+    else:
+        exts = [".so", ".dylib", ".dll"]
+    dirs = [Path(d) for d in extra_dirs] + [root, root / "build", root / "build" / "Release",
+            root / "build" / "Debug",
+            root.parent / "build" / root.name,
+            root.parent / "build" / root.name / "Release",
+            root.parent / "build" / root.name / "Debug"]
+    candidates = ([Path(override)] if override else
+                  [d / f"lib{name}{e}" for d in dirs for e in exts])
+    for cand in candidates:
+        if cand.is_file():
+            if sys.platform.startswith("win") and \
+                    hasattr(os, "add_dll_directory"):
+                os.add_dll_directory(str(cand.resolve().parent))
+            return ctypes.CDLL(str(cand)), str(cand)
+    raise OSError(
+        f"lib{name} shared library not found; build it first "
+        f"(make -C {root.name} / cmake --build build) or set "
+        f"{env_var}. Searched: " +
+        ", ".join(str(c) for c in candidates))
+
+_lib, _lib_path = _load_shared_lib("quant", "LIBQUANT_SO")
 
 _d = ctypes.c_double
 _i = ctypes.c_int
@@ -179,7 +219,7 @@ def bs_call_batch(K, S, T, sigma, r=0.0, q=0.0, is_call=True,
     pay).  Pure C computation, no Python callback, so this is safe to
     parallelise -- unlike param_sweep/walk_forward below."""
     if not _HAS_BATCH:
-        raise RuntimeError("libquant.so lacks batch API; rebuild libquant")
+        raise RuntimeError("libquant library lacks batch API; rebuild libquant")
     k = np.ascontiguousarray(np.asarray(K, dtype=np.float64))
     out = np.empty(k.shape, dtype=np.float64)
     if k.size:
@@ -194,7 +234,7 @@ def bs_call_batch(K, S, T, sigma, r=0.0, q=0.0, is_call=True,
                 float(q), float(sigma), int(is_call), _ptr(out.ravel()))
         else:
             raise RuntimeError(
-                "libquant.so lacks quant_bs_batch_strikes_mt; rebuild")
+                "libquant library lacks quant_bs_batch_strikes_mt; rebuild")
     return out
 
 
@@ -366,7 +406,7 @@ def backtest_multi(bars, strategy, initial_cash=100_000.0, cost_bps=0.0,
     n_rebalances, total_costs, total_traded_notional, total_turnover,
     avg_turnover, final_cash, final_positions)."""
     if not _HAS_MULTI:
-        raise RuntimeError("libquant.so lacks quant_backtest_multi; "
+        raise RuntimeError("libquant library lacks quant_backtest_multi; "
                            "rebuild including src/backtest_multi.c")
     a = np.asarray(bars, dtype=np.float64)
     if a.ndim == 2:  # closes only
@@ -460,7 +500,7 @@ def _multi_result_dict(res, n_bars, n_assets):
 
 def _check_batch():
     if not _HAS_BATCH:
-        raise RuntimeError("libquant.so lacks batch API; rebuild libquant")
+        raise RuntimeError("libquant library lacks batch API; rebuild libquant")
 
 
 def backtest_multi_weights(bars_or_closes, weights, initial_cash=100_000.0,
@@ -705,7 +745,7 @@ def backtest_multi2(bars, strategy, **kwargs):
     (total_costs/spread/slippage/dividends/borrow/margin/cash interest),
     turnover, n_liquidations, halted_bar, final positions."""
     if not _HAS_MULTI2:
-        raise RuntimeError("libquant.so lacks quant_backtest_multi2; rebuild")
+        raise RuntimeError("libquant library lacks quant_backtest_multi2; rebuild")
     a = _bars3d(bars)
     n_bars, n_assets = a.shape[0], a.shape[1]
     cfg, _keep = _cfg2(n_assets, **kwargs)
@@ -776,7 +816,7 @@ def param_sweep(bars, strategy_factory, params, n_threads=1, **kwargs):
     (see _check_py_n_threads); n_threads must be 1."""
     _check_py_n_threads(n_threads, "param_sweep")
     if not _HAS_MULTI2:
-        raise RuntimeError("libquant.so lacks quant_param_sweep; rebuild")
+        raise RuntimeError("libquant library lacks quant_param_sweep; rebuild")
     # Implemented via repeated backtest_multi2 for callback simplicity;
     # the C quant_param_sweep is used by walk_forward internally.
     ppy = kwargs.get("periods_per_year", 252)
@@ -805,7 +845,7 @@ def walk_forward(bars, strategy_factory, params, train_len, test_len,
     (see _check_py_n_threads); n_threads must be 1."""
     _check_py_n_threads(n_threads, "walk_forward")
     if not _HAS_MULTI2:
-        raise RuntimeError("libquant.so lacks quant_walk_forward; rebuild")
+        raise RuntimeError("libquant library lacks quant_walk_forward; rebuild")
     a = _bars3d(bars)
     n_bars, n_assets = a.shape[0], a.shape[1]
     cfg, _keep = _cfg2(n_assets, **kwargs)
@@ -881,17 +921,17 @@ def tearsheet(result, path, periods_per_year=252, rolling_window=63,
     """Render SVG tearsheet (equity, drawdown, rolling Sharpe, monthly
     returns diverging heatmap, exposure, log equity) via libplot.
     result: dict from backtest_multi2 (needs equity; weights/gross/net
-    used for exposure). Requires libquant_tearsheet.so next to
-    libquant.so (built when sibling libplot present; override path with
+    used for exposure). Requires the libquant_tearsheet shared library
+    (built when sibling libplot present; override path with
     LIBQUANT_TEARSHEET_SO). Returns path."""
-    so = os.environ.get(
-        "LIBQUANT_TEARSHEET_SO",
-        str(Path(_lib_path).resolve().parent / "libquant_tearsheet.so"))
-    if not os.path.exists(so):
+    try:
+        lib, so = _load_shared_lib(
+            "quant_tearsheet", "LIBQUANT_TEARSHEET_SO",
+            extra_dirs=[Path(_lib_path).resolve().parent])
+    except OSError as exc:
         raise RuntimeError(
-            f"tearsheet module not built ({so} missing); build with "
-            "sibling libplot present: make libquant_tearsheet.so")
-    lib = ctypes.CDLL(so)
+            "tearsheet module not built; build with sibling libplot "
+            "present: make libquant_tearsheet.<dll|so|dylib>") from exc
     lib.quant_tearsheet_svg.argtypes = [
         ctypes.c_char_p, _dp, _i, _dp, _i, _dp, _dp, _i, _i, _i,
         ctypes.c_char_p]
@@ -976,7 +1016,7 @@ def fourier_model(kind, **params):
 
 def _check_fourier():
     if not _HAS_FOURIER:
-        raise RuntimeError("libquant.so built without Fourier module; rebuild")
+        raise RuntimeError("libquant library built without Fourier module; rebuild")
 
 
 def cf_log_return(model, T, u, r=0.0, q=0.0):
