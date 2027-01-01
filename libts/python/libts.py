@@ -7,7 +7,9 @@ GARCH(1,1) Gaussian MLE, Kalman local-level / local-linear-trend
 forecast intervals, the circular moving block bootstrap, and
 Gaussian / Student-t hidden Markov models (forward-backward,
 Viterbi, Baum-Welch EM), and the robust (Student-t observation)
-Kalman filter/smoother/ECM fit with per-observation outlier weights.
+Kalman filter/smoother/ECM fit with per-observation outlier weights,
+and a differentiable Kalman (exact gradient, seasonal, robust t)
+fit by Adam.
 Requires numpy.  Models are plain dicts (the C structs are fixed-size,
 nothing to free); a fitted dict can be passed back to the forecast
 functions, and a hand-built dict works too, e.g.
@@ -120,6 +122,20 @@ class _KalmanRobustModel(ctypes.Structure):
                 ("iterations", _i), ("converged", _i)]
 
 
+class _KalmanDiffModel(ctypes.Structure):
+    _fields_ = [("trend", _i), ("period", _i), ("sigma_eps2", _d),
+                ("sigma_eta2", _d), ("sigma_zeta2", _d),
+                ("sigma_omega2", _d), ("nu", _d), ("loglik", _d),
+                ("iterations", _i), ("converged", _i),
+                ("grad_norm", _d)]
+
+
+class _Adam(ctypes.Structure):
+    _fields_ = [("dim", _i), ("t", _i), ("horizon", _i),
+                ("lr", _d), ("beta1", _d), ("beta2", _d), ("eps", _d),
+                ("m", _d * 16), ("v", _d * 16)]
+
+
 class _AdfResult(ctypes.Structure):
     _fields_ = [("stat", _d), ("gamma", _d), ("crit", _d * 3),
                 ("pvalue_approx", _d), ("lags", _i), ("nobs", _i),
@@ -183,6 +199,12 @@ _SIGNATURES = {
     "ts_kalman_robust_fit": ([_dp, _i, _i, _d, _i, _i, _d,
                               ctypes.POINTER(_KalmanRobustModel),
                               _dp], _i),
+    "ts_kalman_diff_theta_dim": ([_i, _i, _i], _i),
+    "ts_kalman_diff_loglik": ([_dp, _i, _i, _i, _d, _i, _dp, _i, _dp], _d),
+    "ts_adam_init": ([ctypes.POINTER(_Adam), _i, _d, _i], _i),
+    "ts_adam_step": ([ctypes.POINTER(_Adam), _dp, _dp], _i),
+    "ts_kalman_adam_fit": ([_dp, _i, _i, _i, _d, _i, _i, _d,
+                            ctypes.POINTER(_KalmanDiffModel), _dp], _i),
     "ts_adf": ([_dp, _i, _i, _i, ctypes.POINTER(_AdfResult)], _i),
     "ts_forecast_interval": ([_dp, _dp, _i, _d, _dp, _dp], _i),
     "ts_hmm_loglik": ([_dp, _i, ctypes.POINTER(_HmmModel),
@@ -647,6 +669,55 @@ def kalman_robust_smooth(y, model=None, trend=False, sigma_eps2=None,
         "ts_kalman_robust_smooth")
     return {"a_smooth": a_smooth, "p_smooth": p_smooth, "weights": w,
             "iterations": iters.value, "converged": bool(conv.value)}
+
+
+# ---------------- differentiable Kalman + Adam ----------------
+def kalman_diff_loglik(y, theta, trend=False, period=0, nu=0.0,
+                       estimate_nu=False):
+    """Differentiable Kalman objective + exact gradient.
+
+    theta = log-variances [eps2, eta2, (zeta2), (omega2), (log nu)]
+    (see ts.h for layout). nu <= 0: Gaussian exact loglik.
+    nu > 0: robust Student-t predictive t-score (approximate,
+    not an exact marginal likelihood; differs from the ECM fit's
+    reported score -- see ts.h). period >= 2 adds dummy seasonal.
+    Returns (loglik, grad ndarray)."""
+    a = _arr(y)
+    th = _arr(theta, "theta")
+    dim = _lib.ts_kalman_diff_theta_dim(int(bool(trend)), int(period),
+                                        int(bool(estimate_nu)))
+    if dim < 0 or th.size != dim:
+        raise ValueError(f"theta length {th.size} != expected {dim}")
+    grad = np.empty(dim)
+    ll = _lib.ts_kalman_diff_loglik(
+        _ptr(a), a.size, int(bool(trend)), int(period), float(nu),
+        int(bool(estimate_nu)), _ptr(th), dim, _ptr(grad))
+    if not np.isfinite(ll):
+        raise ValueError("ts_kalman_diff_loglik failed (bad input)")
+    return ll, grad
+
+
+def kalman_adam_fit(y, trend=False, period=0, nu=0.0,
+                    estimate_nu=False, max_iter=0, lr=0.0):
+    """Fit structural Kalman variances by Adam on the exact
+    gradient (multi-start piloted; see ts.h caveats).
+    nu > 0 selects the robust Student-t objective.
+    Returns model dict plus "weights" (causal outlier weights,
+    all 1 for Gaussian)."""
+    a = _arr(y)
+    m = _KalmanDiffModel()
+    w = np.empty(a.size)
+    _check(_lib.ts_kalman_adam_fit(
+        _ptr(a), a.size, int(bool(trend)), int(period), float(nu),
+        int(bool(estimate_nu)), int(max_iter), float(lr),
+        ctypes.byref(m), _ptr(w)), "ts_kalman_adam_fit")
+    return {"trend": m.trend, "period": m.period,
+            "sigma_eps2": m.sigma_eps2, "sigma_eta2": m.sigma_eta2,
+            "sigma_zeta2": m.sigma_zeta2,
+            "sigma_omega2": m.sigma_omega2, "nu": m.nu,
+            "loglik": m.loglik, "iterations": m.iterations,
+            "converged": bool(m.converged), "grad_norm": m.grad_norm,
+            "weights": w}
 
 
 # ---------------- ADF / intervals / bootstrap ----------------

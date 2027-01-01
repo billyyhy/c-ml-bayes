@@ -221,6 +221,39 @@ gf2 = ts.kalman_filter(y_r, sigma_eps2=0.49, sigma_eta2=0.04)
 check("robust nu->inf == Gaussian",
       np.max(np.abs(rf_inf["a_filt"] - gf2["a_filt"])) < 1e-4)
 
+# --- differentiable Kalman + Adam ---
+theta = np.log([0.8, 0.05])
+ll_d, grad_d = ts.kalman_diff_loglik(y, theta)
+h = 1e-5
+fd = np.array([(ts.kalman_diff_loglik(y, theta + h*np.eye(2)[i])[0]
+                - ts.kalman_diff_loglik(y, theta - h*np.eye(2)[i])[0])
+               / (2*h) for i in range(2)])
+print(f"diff grad={grad_d} fd={fd}")
+check("diff gradient matches FD",
+      np.max(np.abs(grad_d - fd) / (1 + np.abs(grad_d))) < 1e-5)
+dm = ts.kalman_adam_fit(y)
+print(f"adam fit: eps2={dm['sigma_eps2']:.4f} eta2={dm['sigma_eta2']:.4f} "
+      f"ll={dm['loglik']:.3f} evals={dm['iterations']}")
+check("adam fit loglik >= NM fit - 0.5", dm["loglik"] >= km["loglik"] - 0.5)
+check("adam fit recovery", abs(dm["sigma_eps2"] - 1.0) < 0.2)
+# seasonal
+rng_s = np.random.default_rng(3)
+seas = np.array([2,-1,0.5,1.5,-2,0,1,-0.5,0.8,-1.2,0.3,0.6])
+seas -= seas.mean()
+y_seas = 10 + np.cumsum(rng_s.normal(scale=0.1, size=1200)) \
+    + seas[np.arange(1200) % 12] + rng_s.normal(scale=0.5, size=1200)
+sm_adam = ts.kalman_adam_fit(y_seas, period=12)
+print(f"seasonal adam: eps2={sm_adam['sigma_eps2']:.4f} "
+      f"omega2={sm_adam['sigma_omega2']:.5f}")
+check("seasonal adam recovery", abs(sm_adam["sigma_eps2"] - 0.25) < 0.1)
+# robust
+y_sp2 = y.copy(); y_sp2[1500] += 30.0
+rm_adam = ts.kalman_adam_fit(y_sp2, nu=5.0)
+print(f"robust adam: eps2={rm_adam['sigma_eps2']:.4f} "
+      f"spike_w={rm_adam['weights'][1500]:.4f}")
+check("robust adam spike weight", rm_adam["weights"][1500] < 0.05)
+
+
 # --- error paths ---
 try:
     ts.ols(np.ones((3, 2)), [1.0, 2.0]); check("ols shape mismatch raises", False)

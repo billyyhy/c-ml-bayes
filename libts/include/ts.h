@@ -276,6 +276,114 @@ int ts_kalman_robust_fit(const double *y, int n, int trend, double nu,
                          ts_kalman_robust_model *out,
                          double *weights_out);
 
+/* ---------------- differentiable Kalman + Adam ----------------
+ * The Kalman recursion written with forward-mode dual numbers
+ * (value + gradient vector, hand-rolled in src/kalman_diff.c --
+ * libts deliberately does NOT link libbayes/libml autodiff, so it
+ * stays a standalone libm-only library; the price is forward mode
+ * costs O(dim) per scalar op, fine for the <= 5 hyperparameters
+ * here, wrong tool for differentiating w.r.t. thousands of inputs).
+ * Gradient is exact for the objective as defined (not finite
+ * differences), including through the robust weight iteration,
+ * which is unrolled for a FIXED number of iterations
+ * (TS_KALMAN_DIFF_WEIGHT_ITERS) so the objective is a fixed smooth
+ * function of theta -- no implicit-function-theorem correction,
+ * and no iteration-count jumps as theta moves.
+ *
+ * Structural model: local level (+ optional local linear trend)
+ * (+ optional dummy seasonal of the given period, period >= 2;
+ * period 0/1 = none, max TS_KALMAN_MAX_PERIOD):
+ *   y_t = mu_t + gamma_t + eps_t
+ *   mu_{t+1} = mu_t + nu_t + eta_t,  nu_{t+1} = nu_t + zeta_t
+ *   gamma_{t+1} = -(gamma_t + ... + gamma_{t-period+2}) + omega_t
+ * theta layout (log-variances, so positivity is automatic):
+ *   theta[0] = log sigma_eps2, theta[1] = log sigma_eta2,
+ *   then log sigma_zeta2 if trend, then log sigma_omega2 if
+ *   seasonal, then log nu if estimate_nu (robust only).
+ * nu <= 0 selects the Gaussian model (exact innovation
+ * log-likelihood, same diffuse kappa=1e7 init as ts_kalman_filter,
+ * and identical loglik for trend/level-only models). nu > 0
+ * selects the Student-t observation model: the objective is an
+ * approximate predictive t-score -- t density of one-step
+ * innovations at scale sqrt(Pzz_t + sigma_eps2) (state-prediction
+ * variance plus t scale^2), causal unrolled weights for the state
+ * update, t=0 skipped. It is NOT an exact marginal likelihood,
+ * and deliberately differs from ts_kalman_robust_model's reported
+ * score (weighted F_t = Pzz_t + sigma_eps2/w_t): that score is
+ * degenerate under direct maximisation (sigma_eps2 -> 0 inflates
+ * it; measured 0.49 -> 0.12 on t4 data), so do not compare the
+ * two numbers. Compare this objective only within the same
+ * nu/model family. */
+#define TS_KALMAN_MAX_PERIOD 24
+#define TS_KALMAN_DIFF_WEIGHT_ITERS 6
+
+typedef struct {
+    int trend;
+    int period;                  /* 0/1 = no seasonal, else >= 2 */
+    double sigma_eps2;
+    double sigma_eta2;
+    double sigma_zeta2;          /* 0 if no trend */
+    double sigma_omega2;         /* seasonal disturbance var, 0 if none */
+    double nu;                   /* <= 0 = Gaussian */
+    double loglik;               /* objective at the optimum */
+    int iterations;              /* gradient evaluations, all starts */
+    int converged;
+    double grad_norm;            /* max |d loglik/d theta| at optimum */
+} ts_kalman_diff_model;
+
+/* theta dimension for a configuration, or -1 if invalid. */
+int ts_kalman_diff_theta_dim(int trend, int period, int estimate_nu);
+
+/* Objective (loglik / robust t-score) and, if grad_out != NULL,
+ * its exact gradient w.r.t. theta[0..dim-1]. dim must equal
+ * ts_kalman_diff_theta_dim(trend, period, estimate_nu).
+ * Returns NaN on bad input. */
+double ts_kalman_diff_loglik(const double *y, int n, int trend,
+                             int period, double nu, int estimate_nu,
+                             const double *theta, int dim,
+                             double *grad_out);
+
+/* Generic Adam minimiser state (bias-corrected, Kingma & Ba).
+ * Fixed capacity TS_ADAM_MAX_DIM; no allocation, nothing to free.
+ * ts_adam_step applies one descent step on x given grad = df/dx,
+ * with learning rate lr_t = lr * schedule(t) where schedule is
+ * cosine decay to 10% over horizon steps (horizon <= 0 = constant
+ * lr). Exposed because it is generally useful for the small
+ * smooth objectives in this library; the Kalman fit below is
+ * built on it. */
+#define TS_ADAM_MAX_DIM 16
+typedef struct {
+    int dim;
+    int t;                       /* steps taken */
+    int horizon;                 /* cosine-decay horizon, <=0 = const */
+    double lr, beta1, beta2, eps;
+    double m[TS_ADAM_MAX_DIM];
+    double v[TS_ADAM_MAX_DIM];
+} ts_adam;
+
+int ts_adam_init(ts_adam *a, int dim, double lr, int horizon);
+int ts_adam_step(ts_adam *a, double *x, const double *grad);
+
+/* Fit variances (and optionally nu, robust only) by Adam on the
+ * differentiable objective, multi-start over signal/noise ratios
+ * q = sigma_eta2/sigma_eps2 (robust starts from a MAD of first
+ * differences, like the ECM fit). max_iter <= 0 means 300 gradient
+ * steps per start; lr <= 0 means 0.1. The best theta seen along
+ * the trajectory is returned (Adam with decay does not monotone-
+ * improve), projected to log-variance in [-40, 40] and, when
+ * estimating, nu in [2.1, 200]. weights_out (may be NULL) gets
+ * final causal outlier weights (all 1 for Gaussian).
+ * Caveats: Adam finds a local optimum of a weakly identified
+ * objective -- same pile-up / ratio-only identification as
+ * ts_kalman_fit; multi-start mitigates, does not eliminate.
+ * Convergence is declared when max|grad|/n < 1e-6 at the returned
+ * point; treat `converged` as indicative, check grad_norm. */
+int ts_kalman_adam_fit(const double *y, int n, int trend, int period,
+                       double nu, int estimate_nu,
+                       int max_iter, double lr,
+                       ts_kalman_diff_model *out,
+                       double *weights_out);
+
 /* ---------------- ADF unit-root test ---------------- */
 enum { TS_ADF_NONE = 0, TS_ADF_CONST = 1, TS_ADF_TREND = 2 };
 

@@ -23,6 +23,7 @@ make test   # C simulation suite + Python binding tests (fixed seeds)
 | GARCH(1,1) | `ts_garch_fit`, `ts_garch_loglik`, `ts_garch_forecast_var` | Gaussian (Q)MLE, Nelder–Mead on transformed parameters enforcing ω>0, α,β>0, α+β<1 |
 | Kalman | `ts_kalman_filter`, `ts_kalman_smooth`, `ts_kalman_fit`, `ts_kalman_forecast` | local level & local linear trend, RTS smoother, MLE of variances over log-parameters, diffuse-style init (κ=1e7) |
 | Robust Kalman | `ts_kalman_robust_filter`, `ts_kalman_robust_smooth`, `ts_kalman_robust_fit` | Student-t observation error via scale-mixture variational/ECM approximation; per-observation outlier weights; causal filter + batch smoother; ECM variance (and optional nu) estimation |
+| Differentiable Kalman | `ts_kalman_diff_loglik`, `ts_kalman_adam_fit`, `ts_adam_*` | exact gradient of the Kalman loglik (forward-mode dual numbers, hand-rolled, no autodiff library linked) w.r.t. log-variances; level/trend/dummy-seasonal; robust Student-t predictive t-score with unrolled causal weights; Adam fit (bias-corrected, cosine lr decay, piloted multi-start) |
 | ADF | `ts_adf` | regression with none/constant/trend, AIC lag selection up to Schwert's rule, MacKinnon-style critical values (approximate, see below) |
 | Forecast | `ts_ar_forecast`, `ts_arma_forecast`, `ts_kalman_forecast`, `ts_forecast_interval` | psi-weight forecast-error variances; Gaussian intervals |
 | HMM | `ts_hmm_fit`, `ts_hmm_loglik`, `ts_hmm_viterbi` | Gaussian / Student-t (fixed nu) emissions, log-space forward-backward (filtered + smoothed), Viterbi, Baum-Welch EM multi-restart, states sorted by variance |
@@ -220,8 +221,24 @@ large, so this is a magnitude check, not a 4-core scaling claim.
   approached but never reached. σ₁² starts at the unconditional
   variance. Only GARCH(1,1) with constant mean — no GJR/EGARCH, no
   ARMA-GARCH mean equation.
-- **Kalman**: only local level and local linear trend (no seasonal or
-  cycle components, no regression effects). Initialisation is
+- **Differentiable Kalman / Adam**: gradient is exact for the
+  objective as defined (forward-mode duals; robust weights unrolled
+  a fixed 6 iterations, no implicit-function correction). The
+  robust objective is a predictive t-score at unweighted scale
+  sqrt(Pzz + sigma_eps2), deliberately not the ECM fit's reported
+  weighted-F score, which is degenerate under direct maximisation
+  (sigma_eps2 -> 0 inflates it; measured 0.49 -> 0.12). The two
+  scores are not comparable. Adam is NOT faster than the existing
+  estimators on small models (measured below: Nelder-Mead and ECM
+  both win at 2-3 parameters, dual-number overhead + more
+  evaluations); its value is seasonal/multi-parameter models where
+  no EM/NM fit exists in this library, and having an exact
+  gradient at all. Piloted multi-start can drop a slow-descending
+  start. Forward mode costs O(dim) per op -- right for <= 5
+  hyperparameters, wrong for differentiating w.r.t. many inputs.
+- **Kalman**: filter/smoother/forecast are local level and local
+  linear trend only (seasonal exists only in the differentiable
+  fit; no cycle components, no regression effects). Initialisation is
   diffuse-*style* (P₀ = 1e7·I), not an exact diffuse filter; the first
   innovation contributes an almost parameter-free constant to the
   log-likelihood. Variance MLE can pile up at σ²_η ≈ 0 when the
@@ -288,6 +305,22 @@ Simulation-based, all numbers from the test run, not asymptotics:
   low, see limitations), estimated nu=5.1 from a start of 7 (true
   4); Gaussian MLE on the same data inflates eps2 to 1.067.
   Smoothed level MSE 0.088 robust vs 0.100 Gaussian.
+- **Differentiable Kalman** (tests/test_kalman_diff.c): gradient vs
+  Richardson finite differences, worst rel err 4.9e-08 (level),
+  3.2e-08 (trend), 1.7e-05 (seasonal-4), 8.8e-05 (trend+seasonal-12;
+  FD floor from kappa=1e7 cancellation, h-convergence checked),
+  3.2e-07 (robust, incl. estimated nu). Gaussian loglik matches
+  `ts_kalman_filter` to 2.4e-09. Adam recovery: level (n=3000)
+  eps2=0.990, eta2=0.085, loglik identical to Nelder-Mead
+  (-4686.419) but slower (289 gradient evals, 0.24s vs 0.10s);
+  seasonal-12 (n=1200, true eps2=0.25, eta2=0.01, omega2=0.0025)
+  eps2=0.256, eta2=0.012, omega2=0.0036; robust t4 + 30-sigma spike
+  (n=3000, true eps2=0.49, eta2=0.04, nu=4) Adam eps2=0.571,
+  eta2=0.049, nu=5.5, spike weight 0.0043, 331 evals / 1.9s vs ECM
+  eps2=0.669, eta2=0.033, nu=6.4, 224 iters / 1.5s -- Adam recovers
+  parameters at least as well here but is not faster; scores are
+  different objectives and not compared. Timings on the dev VM
+  (~1.5-core quota), magnitude only.
 - **95% forecast-interval coverage**: AR(1) estimated, h=1: 0.951,
   h=5: 0.949 (2000 reps); Kalman local level h=3: 0.949 with true
   parameters (2000 reps), 0.943 with estimated parameters (300 reps).
@@ -307,12 +340,14 @@ src/arma.c                    AR (YW/OLS), ARMA CSS, AR/ARMA forecast
 src/garch.c                   GARCH(1,1) MLE + variance forecast
 src/kalman.c                  filter / RTS smoother / MLE / forecast
 src/kalman_robust.c           Student-t observation robust Kalman (VB/ECM)
+src/kalman_diff.c             differentiable Kalman (dual numbers) + Adam
 src/adf.c                     ADF test
 src/bootstrap.c               moving block bootstrap (OpenMP)
 src/hmm.c                     HMM forward-backward / Viterbi / Baum-Welch
 tests/test_acf_arma.c
 tests/test_garch_kalman.c
 tests/test_kalman_robust.c
+tests/test_kalman_diff.c
 tests/test_adf_forecast.c
 tests/test_bootstrap.c
 tests/test_hmm.c
