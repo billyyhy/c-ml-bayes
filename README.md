@@ -70,7 +70,7 @@ buffers to C). See [docs/01-why-c.md](docs/01-why-c.md).
 | Library | What it does | Python binding |
 |---|---|---|
 | [`libbayes/`](libbayes/) | **Bayesian inference (flagship).** Reverse-mode autodiff; NUTS/HMC, adaptive MH, slice, Gibbs; ADVI, Laplace, simplified Pathfinder; GLM / robust-t / state-space / GP / mixture model library; PSIS-LOO, WAIC, PPC, E-BFMI; generic SBC harness; constraint transforms, MVN/LKJ, R-hat/ESS | Yes (ctypes) |
-| [`libml/`](libml/) | Tensor autodiff; NN / conv / attention / RNN / LSTM / GRU / transformer layers; classical ML (SVM, GP, GMM, naive Bayes, LDA/QDA, DBSCAN, isolation forest, t-SNE, k-means, PCA); CART / random forest / histogram GBM with native NaN + categorical handling; preprocessing, pipelines, hyperparameter search incl. Bayesian optimization; model serialization | Yes (ctypes, scikit-learn-style) |
+| [`libml/`](libml/) | Tensor autodiff; NN / conv / attention / RNN / LSTM / GRU / transformer layers; classical ML (SVM, GP, GMM, naive Bayes, LDA/QDA, DBSCAN, isolation forest, t-SNE, k-means, PCA); CART / random forest / histogram GBM (XGBoost/LightGBM/CatBoost-style: L1/L2/gamma, leaf-wise + oblivious growth, DART, monotone constraints, ordered target encoding, native NaN, OpenMP); preprocessing, pipelines, hyperparameter search incl. Bayesian optimization; model serialization | Yes (ctypes, scikit-learn-style) |
 | [`librl/`](librl/) | Reinforcement learning: bandits (UCB, Thompson), MDP dynamic programming, tabular TD (Q-learning, SARSA, TD(λ)), DQN / A2C / PPO, DDPG / TD3 / SAC; gridworld, cliff walking, CartPole, Pendulum, and an LQR environment with analytic ground truth | Not yet |
 | [`libquant/`](libquant/) | Black-Scholes + Greeks + implied vol; performance metrics (Sharpe, Sortino, drawdown, Calmar); no-lookahead backtest engine (next-bar execution, costs/slippage); mean-variance + risk parity | Not yet |
 | [`libts/`](libts/) | Univariate time series: ACF/PACF, AR/ARMA, GARCH(1,1), Kalman filter/smoother (local level/trend), ADF unit-root test, forecasts with prediction intervals | Not yet |
@@ -332,10 +332,16 @@ forest, t-SNE (exact O(n²)).
 
 **Trees.** CART exact-split trees, random forest (bootstrap, OOB
 score), gradient boosting (regression + binary log-loss, Newton
-leaf values), and a histogram GBM engine (≤256 quantile bins,
+leaf values), and a histogram GBM engine upgraded to
+XGBoost/LightGBM/CatBoost-style features (≤256 quantile bins,
 multiclass softmax, **native NaN direction learning** — no
 imputation needed — native categorical one-vs-rest splits up to 128
-codes, early stopping truncated to the best round, impurity +
+codes or CatBoost ordered target encoding, L1/L2/gamma/
+min_child_weight/max_delta_step regularisation, row + column
+subsampling, level-wise and leaf-wise growth, oblivious trees,
+DART dropout, monotone constraints, histogram subtraction,
+OpenMP multithreading with thread-count-independent results,
+early stopping truncated to the best round, impurity +
 permutation feature importance).
 
 **Engineering.** Imputer (mean/median), MinMaxScaler,
@@ -353,7 +359,16 @@ circles data: logistic 0.600/AUC 0.558 vs random forest
 0.946/AUC 0.995 with OOB 0.961 tracking test; RF 5-fold CV mean
 0.959; GBM R²=0.974, AUC 0.993; histogram GBM R²=0.990, 3-class
 accuracy 0.987, NaN-bearing data 0.886 (chance 0.5), categorical
-1.0, early stopping at round 19/500; CNN shape classification test
+1.0, early stopping at round 19/500; leaf-wise 15 leaves R²=0.9825
+beats level-wise depth-6 (48 leaves) 0.9814; ordered target
+encoding R²=0.9701 vs native categorical 0.9249 (40 categories,
+leakage-free by construction and exact-value tested); monotone
+constraint exactly non-decreasing on a dense grid; DART at lr=1
+R²=0.9787 (at lr=0.1 it underfits, R²=0.67 — dropout replaces
+shrinkage); 100k×20 benchmark fit 8.7s (old engine) → 6.4s
+level-wise / 5.2s leaf-wise single-thread, 4.8s/4.1s multithread
+with OMP_WAIT_POLICY=PASSIVE (default spin-wait is slower than
+one thread on CPU-quota-limited containers — documented); CNN shape classification test
 accuracy 1.000; tiny transformer next-token loss 2.214 → 0.142
 (random 2.079); LSTM delayed-memory accuracy 1.000; SVM XOR/circles
 1.0; GP 95% interval coverage 0.98; GMM means within 0.018; QDA
@@ -368,7 +383,8 @@ hierarchical logistic NUTS — with an honest warning that the
 **Limits (honest).** Double precision and CPU only; no GPU, no
 mixed precision (no benefit in a double-only CPU design), no BLAS
 (matmul is a naive triple loop — large matrices will be much slower
-than PyTorch), no multithreading. No slicing/views (reshape/permute
+than PyTorch); multithreading only in the histogram GBM (OpenMP,
+can be compiled out). No slicing/views (reshape/permute
 copy), no concat op yet (RNN output assembly is O(T²) as a
 consequence), no sparse tensors, no higher-order gradients, graph
 rebuilt each iteration. Attention materialises T×T scores (no
@@ -376,8 +392,10 @@ flash); conv is direct (no im2col/GEMM). SVM is binary-only; GP has
 a single isotropic lengthscale (no ARD); SVM/GP/t-SNE/DBSCAN are
 exact O(n²). UMAP is deliberately skipped (large engineering cost,
 weak verification baseline; t-SNE covers small-data visualisation).
-The histogram engine rebuilds histograms per node, so million-row
-data still loses to LightGBM. Known failure kept in the tests:
+The histogram GBM still loses to XGBoost/LightGBM/CatBoost on
+million-row data and lacks GPU/distributed training, ONNX export,
+interaction constraints, custom objectives, and sample weights
+(full gap table in libml/README.md). Known failure kept in the tests:
 greedy CART splits fail on XOR quadrants at depth 4 (0.725) and
 only learn it at depth 6.
 

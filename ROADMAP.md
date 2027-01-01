@@ -32,8 +32,10 @@ is called done. No parity claims with scikit-learn / PyTorch / Stan.
 - **libml** — tensor autodiff (incl. exp/log/gather/scatter),
   NN/RNN/LSTM/GRU/transformer, classical ML (SVM/GP/GMM/NB/LDA/QDA/
   DBSCAN/isolation forest/t-SNE), CART/random forest/histogram GBM
-  (NaN + categorical native, multiclass, early stopping, feature
-  importance), preprocessing/pipeline, Bayesian optimization,
+  (XGBoost/LightGBM/CatBoost-style: regularisation, leaf-wise +
+  oblivious growth, DART, monotone, ordered target encoding,
+  histogram subtraction, OpenMP), preprocessing/pipeline,
+  Bayesian optimization,
   model serialization, scikit-learn-style Python binding.
 
 ## Planned (candidates, by need)

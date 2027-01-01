@@ -106,6 +106,86 @@ check("HistGBM NaN acc>0.85", hgb.score(Xn, yc) > 0.85)
 check("HistGBM importance sums to 1",
       abs(hgb.feature_importances_.sum() - 1) < 1e-9)
 
+# HistGBM extended params (reg/gamma/leaf-wise/dart/monotone/ordered cat)
+rng3 = np.random.default_rng(11)
+Xh = rng3.normal(size=(800, 4))
+yh = np.sin(2*Xh[:, 0]) + Xh[:, 1]**2 - Xh[:, 2] + rng3.normal(scale=0.1, size=800)
+
+leaf = libml.HistGradientBoostingRegressor(
+    n_estimators=30, growth_policy="leaf", num_leaves=7, max_depth=6).fit(Xh, yh)
+check("HistGBM leaf-wise leaves<=num_leaves",
+      leaf.n_trees_ == 30 and leaf.tree_leaves_.max() <= 7
+      and leaf.tree_leaves(0) <= 7 and np.array_equal(leaf.tree_leaves(), leaf.tree_leaves_))
+check("HistGBM n_splits_>0", leaf.n_splits_ > 0)
+leaf_int = libml.HistGradientBoostingRegressor(
+    n_estimators=5, growth_policy=1, num_leaves=7).fit(Xh, yh)
+check("HistGBM growth_policy int enum", leaf_int.tree_leaves_.max() <= 7)
+try:
+    libml.HistGradientBoostingRegressor(growth_policy="bogus"); _bad = False
+except ValueError:
+    _bad = True
+check("HistGBM bad growth_policy raises", _bad)
+
+lam_lo = libml.HistGradientBoostingRegressor(n_estimators=50, reg_lambda=0.0).fit(Xh, yh)
+lam_hi = libml.HistGradientBoostingRegressor(n_estimators=50, reg_lambda=10000.0).fit(Xh, yh)
+check("HistGBM large reg_lambda shrinks amplitude",
+      lam_hi.predict(Xh).std() < 0.5 * lam_lo.predict(Xh).std())
+
+gam_lo = libml.HistGradientBoostingRegressor(n_estimators=30, gamma=0.0).fit(Xh, yh)
+gam_hi = libml.HistGradientBoostingRegressor(n_estimators=30, gamma=1e9).fit(Xh, yh)
+check("HistGBM large gamma reduces splits",
+      gam_hi.n_splits_ < gam_lo.n_splits_ and gam_hi.n_splits_ == 0)
+
+# monotone: +1 constraint must hold even when the data trend is decreasing
+Xm = rng3.normal(size=(600, 2)); ym = -2*Xm[:, 0] + rng3.normal(scale=0.1, size=600)
+mono = libml.HistGradientBoostingRegressor(
+    n_estimators=100, monotone_constraints=[1, 0]).fit(Xm, ym)
+grid = np.column_stack([np.linspace(-3, 3, 61), np.zeros(61)])
+check("HistGBM monotone +1 predictions non-decreasing",
+      np.all(np.diff(mono.predict(grid)) >= -1e-9))
+try:
+    libml.HistGradientBoostingRegressor(monotone_constraints=[1]).fit(Xm, ym)
+    _bad = False
+except ValueError:
+    _bad = True
+check("HistGBM monotone wrong length raises", _bad)
+
+# ordered categorical encoding: code determines the class
+codes = rng3.integers(0, 10, size=1000)
+Xcat = np.column_stack([codes, rng3.normal(size=1000)])
+ycat = (codes >= 5).astype(int)
+ocat = libml.HistGradientBoostingClassifier(
+    n_estimators=100, categorical=[0], categorical_encoding="ordered").fit(Xcat, ycat)
+check("HistGBM ordered categorical acc>0.9", ocat.score(Xcat, ycat) > 0.9)
+
+# ordered_target_encode must not use a row's own target: the y=1000 row
+# shares its code with a y=0 row and the prior mean is 10, so its encoding
+# is 10 (visited first) or 5 (visited second) - never anywhere near 1000
+# (a leaky full-mean encoding would give ~337-500).
+codes2 = np.array([0, 0] + [1]*98); y2e = np.array([0.0, 1000.0] + [0.0]*98)
+enc = libml.ordered_target_encode(codes2, y2e, prior_weight=1.0, seed=3)
+check("ordered_target_encode no self-leak", enc[1] <= 10.0 + 1e-9)
+check("ordered_target_encode seed reproducible",
+      np.array_equal(enc, libml.ordered_target_encode(codes2, y2e, seed=3))
+      and libml.ordered_target_encode(codes2, y2e).shape == (100,))
+
+Xd = rng3.normal(size=(600, 4)); yd = (Xd[:, 0]**2 + Xd[:, 1]**2 > 1.5).astype(int)
+dart = libml.HistGradientBoostingClassifier(
+    n_estimators=80, dart=True, dart_rate=0.1, seed=3).fit(Xd, yd)
+check("HistGBM DART acc>0.85", dart.score(Xd, yd) > 0.85 and dart.n_trees_ == 160)
+
+kw = dict(n_estimators=50, subsample=0.7, colsample_bytree=0.6,
+          colsample_bylevel=0.8, seed=42, n_threads=2)
+pa = libml.HistGradientBoostingRegressor(**kw).fit(Xh, yh).predict(Xh)
+pb = libml.HistGradientBoostingRegressor(**kw).fit(Xh, yh).predict(Xh)
+check("HistGBM colsample/subsample seed reproducible", np.array_equal(pa, pb))
+
+ob = libml.HistGradientBoostingRegressor(
+    n_estimators=50, oblivious=True, reg_alpha=0.1,
+    min_child_weight=5.0, max_delta_step=1.0).fit(Xh, yh)
+check("HistGBM oblivious/reg_alpha/min_child_weight/max_delta_step R2>0.7",
+      ob.score(Xh, yh) > 0.7)
+
 # integration pipeline libml + libbayes
 from libml_libbayes_pipeline import main as pipeline
 out = pipeline()

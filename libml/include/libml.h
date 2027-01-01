@@ -451,15 +451,58 @@ int ml_tsne(const double *X, int n, int d, double perplexity, int iters,
  *   codes unseen at predict time fall into an "other" bin that always
  *   goes to the rest side. NaN in a categorical feature follows the
  *   same learned missing direction as numeric features.
- * - Loss / leaf values: Newton steps, leaf = -sum(g)/(sum(h)+lambda)
- *   with a fixed internal lambda=1.0; split gain is the usual
- *   second-order gain. Regressor: squared loss (g=F-y, h=1).
+ * - Loss / leaf values: Newton steps with XGBoost-style
+ *   regularisation: leaf = soft_threshold(-sum(g), reg_alpha) /
+ *   (sum(h)+reg_lambda), optionally clipped to max_delta_step and
+ *   to monotone-constraint bounds. Split gain is the regularised
+ *   second-order objective reduction; a split must beat gamma and
+ *   both children must reach min_child_weight (hessian sum) and
+ *   min_samples_leaf. Regressor: squared loss (g=F-y, h=1).
  *   Classifier: softmax cross-entropy, one tree per class per round,
  *   gradients for all classes computed from the same round-start
  *   probabilities. Binary classification also uses 2 classes / 2 trees
  *   per round (no single-logit special case) for uniformity.
  * - Subsample: row subsampling without replacement per round (the
  *   same subset for all class trees in a round), drawn from rng.
+ *   colsample_bytree picks a feature subset per tree,
+ *   colsample_bylevel a further subset per depth level.
+ * - Growth: level-wise (depthwise, default) or leaf-wise best-first
+ *   (LightGBM style, num_leaves caps the leaf count; max_depth still
+ *   caps depth). Oblivious mode (CatBoost style) uses one shared
+ *   split per depth level across all nodes at that level.
+ * - Histogram subtraction: only the smaller child's histogram is
+ *   built by scanning rows; the larger child's is parent minus
+ *   smaller. Feature-parallel histogram/split search under OpenMP
+ *   when built with it (Makefile OPENMP=1, the default; OPENMP=0
+ *   removes the libgomp dependency). Results are identical for any
+ *   thread count: large histograms use a fixed row-block
+ *   decomposition reduced in block order, split choice is merged
+ *   deterministically. On CPU-quota-limited containers OpenMP
+ *   spin-waiting can make multithreading slower than one thread;
+ *   set OMP_WAIT_POLICY=PASSIVE there (measured: 10.9s -> 4.8s).
+ * - DART: dart=1 drops a random subset of existing trees each round
+ *   (rate dart_rate), fits the new tree against the model without
+ *   the dropped trees, then rescales dropped/new tree weights by
+ *   k/(k+1) and 1/(k+1) (k = number dropped, per class for
+ *   classifiers). Incompatible with early stopping truncation
+ *   semantics: early stopping still truncates by round, but DART
+ *   weights of later rounds have already rescaled earlier trees, so
+ *   combining the two is not recommended. DART dropout replaces
+ *   shrinkage: use learning_rate near 1.0 with DART (at lr=0.1 the
+ *   rescaled weights saturate around 1/dart_rate total and the
+ *   model underfits - measured R2 0.67 vs 0.98 at lr=1).
+ * - Monotone constraints: cfg.monotone_constraints[j] in {-1,0,+1}
+ *   (NULL = none). Enforced with XGBoost-style inherited output
+ *   bounds around the parent leaf value, so the fitted function is
+ *   monotone in that feature (numeric splits only; a constraint on
+ *   a categorical feature is ignored).
+ * - Ordered target encoding: cfg.categorical_encoding=1 replaces
+ *   native one-vs-rest categorical splits with CatBoost-style
+ *   ordered target statistics (permutation order, prior smoothing
+ *   cfg.cat_prior_weight; a row's encoding never uses its own
+ *   target). Predict uses full-training smoothed means per code;
+ *   unseen/rare codes get the prior (global mean). Regressor and
+ *   binary classifier only; multiclass falls back to native splits.
  * - Early stopping: if early_stopping_rounds>0 and a validation set
  *   is supplied, validation MSE (regressor) / log-loss (classifier)
  *   is evaluated after each round; training stops after that many
@@ -470,9 +513,15 @@ int ml_tsne(const double *X, int n, int d, double perplexity, int iters,
  * Config sanitisation: a zeroed config is usable - n_estimators<=0
  * ->100, learning_rate<=0 ->0.1, max_depth==0 ->6, max_depth<0 ->
  * unlimited (internal safety cap 32), min_samples_leaf<=0 ->1,
- * subsample outside (0,1] ->1.0, max_bins<=0 ->255, clamped to
- * [2,256]. ml_hist_gbm_default_config() returns the same defaults
- * explicitly (n_estimators=200 there).
+ * subsample/colsample outside (0,1] ->1.0, max_bins<=0 ->255,
+ * clamped to [2,256], reg_lambda<0 ->1, reg_alpha/gamma/
+ * min_child_weight/max_delta_step <=0 -> disabled (0),
+ * num_leaves<=0 ->31, n_threads<=0 -> all cores (OpenMP builds;
+ * ignored otherwise), dart_rate outside (0,1) ->0.1,
+ * cat_prior_weight<=0 ->1. ml_hist_gbm_default_config() returns
+ * explicit defaults (n_estimators=200, reg_lambda=1 there).
+ * NOTE: a zeroed config therefore gets reg_lambda=0, unlike the
+ * default config's 1 - set it explicitly if you zero the struct.
  *
  * All matrices row-major double, n x d. Caller owns buffers.
  * Fit returns NULL on invalid input (n<=0, d<=0, classes<2, NULL X/y).
@@ -480,6 +529,9 @@ int ml_tsne(const double *X, int n, int d, double perplexity, int iters,
  */
 
 typedef struct MlHistGbm MlHistGbm;
+
+enum { ML_GBM_GROW_LEVEL = 0, ML_GBM_GROW_LEAF = 1 };
+enum { ML_GBM_CAT_NATIVE = 0, ML_GBM_CAT_ORDERED_TARGET = 1 };
 
 typedef struct {
     int n_estimators;
@@ -491,6 +543,24 @@ typedef struct {
     int early_stopping_rounds;/* 0 = off; needs a validation set */
     const int *categorical;   /* d entries 0/1, or NULL = all numeric.
                                  Borrowed at fit time only. */
+    /* --- XGBoost/LightGBM/CatBoost-style additions --- */
+    double reg_lambda;        /* L2 leaf penalty; <0 -> 1 */
+    double reg_alpha;         /* L1 leaf penalty (soft threshold) */
+    double gamma;             /* min split gain (objective reduction) */
+    double min_child_weight;  /* min hessian sum per child */
+    double max_delta_step;    /* clip |leaf value|; <=0 = off */
+    double colsample_bytree;  /* feature fraction per tree, (0,1] */
+    double colsample_bylevel; /* feature fraction per depth, (0,1] */
+    int growth_policy;        /* ML_GBM_GROW_LEVEL / ML_GBM_GROW_LEAF */
+    int num_leaves;           /* leaf-wise cap; <=0 -> 31 */
+    int n_threads;            /* <=0 = all cores; OpenMP builds only */
+    int dart;                 /* 1 = DART dropout of earlier trees */
+    double dart_rate;         /* drop probability per tree, (0,1) */
+    int oblivious;            /* 1 = CatBoost oblivious trees */
+    const int *monotone_constraints; /* d entries -1/0/+1 or NULL.
+                                 Borrowed at fit time only. */
+    int categorical_encoding; /* ML_GBM_CAT_NATIVE / _ORDERED_TARGET */
+    double cat_prior_weight;  /* ordered-encoding prior weight; <=0 -> 1 */
 } MlHistGbmConfig;
 
 MlHistGbmConfig ml_hist_gbm_default_config(void);
@@ -519,6 +589,24 @@ void ml_hist_gbm_predict_class(const MlHistGbm *m, const double *X, int n,
                                int *out);
 /* Rounds actually used by predict (after early-stopping truncation). */
 int  ml_hist_gbm_best_iteration(const MlHistGbm *m);
+/* Total trees stored (rounds x trees-per-round, after truncation). */
+int  ml_hist_gbm_n_trees(const MlHistGbm *m);
+/* Leaf count of tree t (0-based), or -1 if t is out of range. */
+int  ml_hist_gbm_tree_leaves(const MlHistGbm *m, int t);
+/* Number of split nodes across all stored trees. */
+int  ml_hist_gbm_n_splits(const MlHistGbm *m);
+/* Threads the library was built to use at most (OpenMP max), else 1. */
+int  ml_hist_gbm_max_threads(void);
+
+/* Ordered target encoding for one categorical column (CatBoost
+ * style): rows are visited in a random permutation; each row's
+ * encoding is (sum of targets of earlier rows with the same code
+ * + prior_weight * mean(y)) / (count of earlier rows + prior_weight),
+ * so a row's own target never leaks into its encoding. codes are
+ * arbitrary integers. prior_weight<=0 -> 1. rng may be NULL.
+ * Returns 0 on success, -1 on bad input. */
+int ml_ordered_target_encode(const int *codes, const double *y, int n,
+                             double prior_weight, MlRng *rng, double *out);
 /* 1 for a regressor, else the number of classes. */
 int  ml_hist_gbm_n_classes(const MlHistGbm *m);
 /* out: d entries, total split gain per feature over the trees used by

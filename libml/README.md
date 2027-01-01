@@ -125,6 +125,86 @@ API 簡化，邊界寫明喺下面。
   GaussianMixture、GaussianNB/MultinomialNB、LDA/QDA、DBSCAN、
   IsolationForest、HistGradientBoosting Classifier/Regressor
 
+## Phase F（2027-01-01 完成）：GBM 升級到 XGBoost/LightGBM/CatBoost 級功能
+
+Histogram 引擎（src/trees2.c）擴充，舊 API 兼容（新 config 欄位加喺尾）：
+
+### 正則化（XGBoost 式）
+- `reg_lambda`（L2，default config 1.0）、`reg_alpha`（L1 soft-threshold
+  leaf）、`gamma`（min split gain）、`min_child_weight`（min hessian
+  sum/child）、`max_delta_step`（clip leaf 值）
+- Gain 係正則化二階 objective reduction，唔係近似
+- `monotone_constraints`（-1/0/+1 per feature）：inherited output
+  bounds 強制，dense grid 驗證 exactly non-decreasing（max decrease 0，
+  無約束版 0.198）
+
+### 抽樣 + 生長策略
+- Row `subsample`、`colsample_bytree`、`colsample_bylevel`，同 seed
+  完全可重現（predictions bitwise identical）
+- Leaf-wise best-first growth（LightGBM 式，`num_leaves` 控制）+
+  level-wise 保留；leaf-wise 15 leaves R2 0.9825 贏 level-wise
+  depth6（48 leaves）0.9814——更少 leaf、更好 R2
+- Oblivious trees（CatBoost 式，每 level 一個 shared split，complete
+  tree 2^depth leaves）：R2 0.9879
+- DART tree dropout：dropout 取代 shrinkage，要 `learning_rate`~1
+  （lr=0.1 時 rescaled weights 飽和、R2 0.67 underfit；lr=1 R2 0.9787，
+  贏 plain lr=1 嘅 0.9532）。同 early stopping 唔好一齊用（weights
+  已 rescale，截斷語義唔乾淨）
+
+### Categorical（CatBoost 式）
+- Native one-vs-rest 保留；新增 ordered target encoding
+  （permutation order + prior smoothing，row 嘅 encoding 永遠唔用
+  自己 target——兩行同 code 測試精確驗證）
+- 40 categories 測試：ordered R2 0.9701 贏 native 0.9249；
+  predict 用 full-training smoothed mean，unseen code 用 prior
+- Regressor + binary classifier；multiclass 自動 fallback native
+- Standalone `ml_ordered_target_encode()` API
+
+### 速度（histogram subtraction + OpenMP）
+- Histogram subtraction：細 child 掃 rows、大 child = parent - 細
+- 多線程：fixed row-block histogram（thread count 唔影響結果，
+  1 vs 4 threads predictions bitwise identical）+ parallel
+  gradient/F-update/predict。Makefile `OPENMP=1` 預設開
+  （依賴 libgomp），`OPENMP=0` 純 libm；CI 用 CFLAGS override
+  唔會甩 -fopenmp（OMPFLAGS 分開）。切換 OPENMP 要 make clean
+- Benchmark（100k x 20、200 trees、depth6、dev VM 4 vCPU quota 受限）：
+  舊引擎單線程 8.7s -> 新 level-wise 單線程 6.4s（subtraction）->
+  leaf-wise31 單線程 5.2s；全線程 + `OMP_WAIT_POLICY=PASSIVE`
+  level 4.8s / leaf31 4.1s。**老實警告**：預設 spin-wait policy
+  喺 quota 受限容器全線程反而 10.9s（慢過單線程），要 set
+  OMP_WAIT_POLICY=PASSIVE。R2 全部 0.9479-0.9550
+- 重跑：`make bench_gbm && ./bench_gbm`
+
+### 驗證（tests/test_gbm2.c，全部 PASS）
+- lambda/alpha 收縮、gamma 減 split（gamma=1e9 零 split）、
+  min_child_weight cap leaves、max_delta_step 精確 bound
+- Leaf-wise leaf 數正確、subsample/colsample seed 可重現、
+  多線程 identical、ordered encoding 無 leakage 精確值、
+  oblivious complete tree、monotone exactly、DART、
+  正則化防 overfit（test MSE 1.2797 -> 1.1749）
+
+### 同 XGBoost/LightGBM/CatBoost 差距（老實表）
+| 功能 | 呢度 | 三巨頭 |
+|---|---|---|
+| L1/L2/gamma/min_child_weight/max_delta | 有 | 有 |
+| Subsample/colsample bytree/bylevel | 有 | 有 |
+| Leaf-wise / level-wise | 有 | LightGBM/XGBoost |
+| Oblivious + ordered target encoding | 有 | CatBoost |
+| DART | 有（tree normalization） | XGBoost |
+| Monotone constraints | 有 | 有 |
+| Histogram subtraction | 有 | 有 |
+| 多線程 | OpenMP，結果 thread-count 無關 | 有，更成熟調度 |
+| GPU 訓練 | **無** | 有 |
+| 分散式訓練 | **無** | 有 |
+| ONNX / 模型格式互通 | **無**（自家序列化只存 NN params） | 有 |
+| Interaction constraints | **無** | XGBoost |
+| Quantile/Huber/custom objective | **無**（squared + softmax log-loss） | 有 |
+| Sample weight | **無**（histogram 引擎） | 有 |
+| GOSS / EFB（LightGBM） | **無** | LightGBM |
+| Ordered boosting（CatBoost 全版） | **無**（只有 ordered encoding） | CatBoost |
+| 百萬行速度 | 慢過（單機、double、無 cache 極致優化） | 快好多 |
+
+
 ## 誠實邊界（未有 / 簡化）
 - Tensor：只有 double、只有 CPU、matmul/transpose 只支援 2D
   （batched matmul 只支援 3D）、無 slicing/view（reshape/permute
@@ -140,11 +220,12 @@ API 簡化，邊界寫明喺下面。
 - Classical：SVM 只做二分類（無 one-vs-rest wrapper）、GP 單一
   isotropic lengthscale（無 ARD）、GMM/QDA full covariance 只啱細 d、
   SVM/GP/t-SNE/DBSCAN 全部 exact O(n^2) 記憶體、無 UMAP
-- Tree 系：舊 exact-split 引擎保留；histogram 引擎每 node 重建
-  histogram（無 subtraction/leaf-wise），百萬行仍慢過 LightGBM；
-  categorical 只做 one-vs-rest、無 colsample/monotonic/sample weight
-- 無 GPU、無多線程、無 BLAS（matmul 係 naive triple loop，
-  大 matrix 會慢過 PyTorch 好多）
+- Tree 系：舊 exact-split 引擎保留；histogram 引擎已加 subtraction/
+  leaf-wise/oblivious/DART/monotone/ordered encoding（Phase F），
+  但百萬行仍慢過 LightGBM/XGBoost；無 sample weight、無
+  interaction constraints、無 quantile/custom objective
+- 無 GPU、無 BLAS（matmul 係 naive triple loop，大 matrix 會慢過
+  PyTorch 好多）；多線程只有 histogram GBM（OpenMP，可關）
 - API 唔跟 PyTorch/sklearn 簽名，係 C 風格重新設計
 - Python binding 未覆蓋：tensor/autodiff、conv/attention/embedding
   等 deep 層（C only）；ctypes 每次 call 有固定 overhead，

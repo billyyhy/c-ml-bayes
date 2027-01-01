@@ -524,12 +524,66 @@ class IsolationForest(_HandleModel):
         _lib.ml_iforest_score(self._h, _dp(X), X.shape[0], _dp(out)); return out
 
 class _HistGbmConfig(ctypes.Structure):
+    # Field order/types must match MlHistGbmConfig in include/libml.h.
     _fields_ = [("n_estimators", _I), ("learning_rate", _D), ("max_depth", _I),
                 ("min_samples_leaf", _I), ("subsample", _D), ("max_bins", _I),
-                ("early_stopping_rounds", _I), ("categorical", IP)]
+                ("early_stopping_rounds", _I), ("categorical", IP),
+                ("reg_lambda", _D), ("reg_alpha", _D), ("gamma", _D),
+                ("min_child_weight", _D), ("max_delta_step", _D),
+                ("colsample_bytree", _D), ("colsample_bylevel", _D),
+                ("growth_policy", _I), ("num_leaves", _I), ("n_threads", _I),
+                ("dart", _I), ("dart_rate", _D), ("oblivious", _I),
+                ("monotone_constraints", IP), ("categorical_encoding", _I),
+                ("cat_prior_weight", _D)]
+
+def _enum_value(value, mapping, name):
+    """Accept a string key or its int code; reject anything else."""
+    if isinstance(value, str):
+        if value in mapping: return mapping[value]
+    elif isinstance(value, (int, np.integer)) and not isinstance(value, bool):
+        if int(value) in mapping.values(): return int(value)
+    raise ValueError(f"{name} must be one of {sorted(mapping)} or "
+                     f"{sorted(mapping.values())}, got {value!r}")
 
 class _HistGbmBase(_HandleModel):
     _free = "ml_hist_gbm_free"
+    def __init__(self, n_estimators=200, learning_rate=0.1, max_depth=6,
+                 min_samples_leaf=1, subsample=1.0, max_bins=255,
+                 early_stopping_rounds=0, categorical=None, seed=2027,
+                 reg_lambda=1.0, reg_alpha=0.0, gamma=0.0,
+                 min_child_weight=0.0, max_delta_step=0.0,
+                 colsample_bytree=1.0, colsample_bylevel=1.0,
+                 growth_policy="level", num_leaves=31, n_threads=0,
+                 dart=False, dart_rate=0.1, oblivious=False,
+                 monotone_constraints=None, categorical_encoding="native",
+                 cat_prior_weight=1.0):
+        """categorical: iterable of feature indices treated as integer codes.
+        growth_policy: 'level' (0) or 'leaf' (1, leaf-wise, num_leaves cap).
+        categorical_encoding: 'native' (0, one-vs-rest splits) or
+        'ordered' (1, ordered target encoding; regressor/binary only).
+        monotone_constraints: per-feature -1/0/+1 list, length == d,
+        validated at fit time. n_threads=0 -> all cores (OpenMP builds)."""
+        self.n_estimators, self.learning_rate = n_estimators, learning_rate
+        self.max_depth, self.min_samples_leaf = max_depth, min_samples_leaf
+        self.subsample, self.max_bins = subsample, max_bins
+        self.early_stopping_rounds = early_stopping_rounds
+        self.categorical, self.seed = categorical, seed
+        self.reg_lambda, self.reg_alpha, self.gamma = reg_lambda, reg_alpha, gamma
+        self.min_child_weight, self.max_delta_step = min_child_weight, max_delta_step
+        self.colsample_bytree = colsample_bytree
+        self.colsample_bylevel = colsample_bylevel
+        self.growth_policy = growth_policy
+        self._growth_policy = _enum_value(
+            growth_policy, {"level": 0, "leaf": 1}, "growth_policy")
+        self.num_leaves, self.n_threads = num_leaves, n_threads
+        self.dart, self.dart_rate = dart, dart_rate
+        self.oblivious = oblivious
+        self.monotone_constraints = monotone_constraints
+        self.categorical_encoding = categorical_encoding
+        self._categorical_encoding = _enum_value(
+            categorical_encoding, {"native": 0, "ordered": 1},
+            "categorical_encoding")
+        self.cat_prior_weight = cat_prior_weight
     def _make_cfg(self, d):
         cat = None
         if self.categorical is not None:
@@ -537,27 +591,49 @@ class _HistGbmBase(_HandleModel):
             cat_arr[list(self.categorical)] = 1
             self._cat_arr = np.ascontiguousarray(cat_arr)
             cat = _ip(self._cat_arr)
-        return _HistGbmConfig(self.n_estimators, self.learning_rate,
-                              self.max_depth, self.min_samples_leaf,
-                              self.subsample, self.max_bins,
-                              self.early_stopping_rounds, cat)
+        mono = None
+        if self.monotone_constraints is not None:
+            mono_arr = np.asarray(self.monotone_constraints)
+            if mono_arr.shape != (d,):
+                raise ValueError(
+                    f"monotone_constraints must have length d={d}, "
+                    f"got shape {mono_arr.shape}")
+            if not np.all(np.isin(mono_arr, (-1, 0, 1))):
+                raise ValueError("monotone_constraints entries must be -1, 0 or 1")
+            self._mono_arr = np.ascontiguousarray(mono_arr, dtype=np.int32)
+            mono = _ip(self._mono_arr)
+        return _HistGbmConfig(
+            self.n_estimators, self.learning_rate, self.max_depth,
+            self.min_samples_leaf, self.subsample, self.max_bins,
+            self.early_stopping_rounds, cat,
+            self.reg_lambda, self.reg_alpha, self.gamma,
+            self.min_child_weight, self.max_delta_step,
+            self.colsample_bytree, self.colsample_bylevel,
+            self._growth_policy, self.num_leaves, self.n_threads,
+            1 if self.dart else 0, self.dart_rate,
+            1 if self.oblivious else 0, mono,
+            self._categorical_encoding, self.cat_prior_weight)
     def _finish(self, d):
         self.best_iteration_ = _lib.ml_hist_gbm_best_iteration(self._h)
+        self.n_trees_ = _lib.ml_hist_gbm_n_trees(self._h)
+        self.n_splits_ = _lib.ml_hist_gbm_n_splits(self._h)
+        self.tree_leaves_ = np.array(
+            [_lib.ml_hist_gbm_tree_leaves(self._h, t)
+             for t in range(self.n_trees_)], dtype=int)
         self.feature_importances_ = np.empty(d)
         _lib.ml_hist_gbm_feature_importance(self._h, _dp(self.feature_importances_))
         return self
+    def tree_leaves(self, t=None):
+        """Leaf count of tree t, or an array over all trees if t is None."""
+        if t is not None:
+            return int(_lib.ml_hist_gbm_tree_leaves(self._h, int(t)))
+        return np.array([_lib.ml_hist_gbm_tree_leaves(self._h, i)
+                         for i in range(_lib.ml_hist_gbm_n_trees(self._h))],
+                        dtype=int)
 
 class HistGradientBoostingClassifier(_HistGbmBase):
     """Histogram GBM, multiclass softmax, NaN-aware, categorical support.
-    categorical: iterable of feature indices treated as integer codes."""
-    def __init__(self, n_estimators=200, learning_rate=0.1, max_depth=6,
-                 min_samples_leaf=1, subsample=1.0, max_bins=255,
-                 early_stopping_rounds=0, categorical=None, seed=2027):
-        self.n_estimators, self.learning_rate = n_estimators, learning_rate
-        self.max_depth, self.min_samples_leaf = max_depth, min_samples_leaf
-        self.subsample, self.max_bins = subsample, max_bins
-        self.early_stopping_rounds = early_stopping_rounds
-        self.categorical, self.seed = categorical, seed
+    See _HistGbmBase.__init__ for parameters."""
     def fit(self, X, y, X_val=None, y_val=None):
         X = _X(X); y = np.ascontiguousarray(y, dtype=np.int32)
         self._ncls = int(y.max())+1; cfg = self._make_cfg(X.shape[1])
@@ -580,14 +656,7 @@ class HistGradientBoostingClassifier(_HistGbmBase):
     def score(self, X, y): return accuracy_score(y, self.predict(X))
 
 class HistGradientBoostingRegressor(_HistGbmBase):
-    def __init__(self, n_estimators=200, learning_rate=0.1, max_depth=6,
-                 min_samples_leaf=1, subsample=1.0, max_bins=255,
-                 early_stopping_rounds=0, categorical=None, seed=2027):
-        self.n_estimators, self.learning_rate = n_estimators, learning_rate
-        self.max_depth, self.min_samples_leaf = max_depth, min_samples_leaf
-        self.subsample, self.max_bins = subsample, max_bins
-        self.early_stopping_rounds = early_stopping_rounds
-        self.categorical, self.seed = categorical, seed
+    """Histogram GBM regressor. See _HistGbmBase.__init__ for parameters."""
     def fit(self, X, y, X_val=None, y_val=None):
         X = _X(X); y = np.ascontiguousarray(y, dtype=np.float64)
         cfg = self._make_cfg(X.shape[1]); rng = _rng(self.seed)
@@ -606,6 +675,34 @@ class HistGradientBoostingRegressor(_HistGbmBase):
         _lib.ml_hist_gbm_predict(self._h, _dp(X), X.shape[0], _dp(out)); return out
     def score(self, X, y): return r2_score(y, self.predict(X))
 
+def ordered_target_encode(codes, y, prior_weight=1.0, seed=None):
+    """CatBoost-style ordered target encoding of one categorical column.
+
+    Rows are visited in a random permutation; each row's encoding is
+    (sum of earlier same-code targets + prior_weight*mean(y)) /
+    (count of earlier same-code rows + prior_weight), so a row's own
+    target never leaks into its encoding. seed=None passes a NULL rng
+    (C-side fixed internal seed); an int seed is reproducible."""
+    codes = np.ascontiguousarray(codes, dtype=np.int32)
+    y = np.ascontiguousarray(y, dtype=np.float64)
+    if codes.ndim != 1 or y.ndim != 1 or len(codes) != len(y):
+        raise ValueError("codes and y must be 1D arrays of equal length")
+    out = np.empty(len(codes))
+    if seed is None:
+        rc = _lib.ml_ordered_target_encode(_ip(codes), _dp(y), len(codes),
+                                           prior_weight, None, _dp(out))
+    else:
+        rng = _rng(seed)
+        rc = _lib.ml_ordered_target_encode(_ip(codes), _dp(y), len(codes),
+                                           prior_weight, ctypes.byref(rng),
+                                           _dp(out))
+    if rc != 0: raise ValueError("ordered_target_encode failed")
+    return out
+
+def hist_gbm_max_threads():
+    """Max threads the C library was built to use (1 without OpenMP)."""
+    return int(_lib.ml_hist_gbm_max_threads())
+
 for _f in ("ml_svm_fit", "ml_gp_fit", "ml_gmm_fit", "ml_nb_gaussian_fit",
            "ml_nb_multinomial_fit", "ml_lda_fit", "ml_qda_fit",
            "ml_iforest_fit", "ml_hist_gbm_classifier_fit",
@@ -620,3 +717,12 @@ _lib.ml_nb_multinomial_fit.argtypes = [DP, IP, _I, _I, _I, _D]
 _lib.ml_lda_fit.argtypes = [DP, IP, _I, _I, _I, _D]
 _lib.ml_qda_fit.argtypes = [DP, IP, _I, _I, _I, _D]
 _lib.ml_dbscan.argtypes = [DP, _I, _I, _D, _I, IP]
+for _f in ("ml_hist_gbm_best_iteration", "ml_hist_gbm_n_trees",
+           "ml_hist_gbm_tree_leaves", "ml_hist_gbm_n_splits",
+           "ml_hist_gbm_max_threads", "ml_ordered_target_encode"):
+    getattr(_lib, _f).restype = _I
+_lib.ml_hist_gbm_n_trees.argtypes = [VP]
+_lib.ml_hist_gbm_tree_leaves.argtypes = [VP, _I]
+_lib.ml_hist_gbm_n_splits.argtypes = [VP]
+_lib.ml_hist_gbm_max_threads.argtypes = []
+_lib.ml_ordered_target_encode.argtypes = [IP, DP, _I, _D, VP, DP]
