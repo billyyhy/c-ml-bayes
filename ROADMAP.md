@@ -12,8 +12,9 @@ is called done. No parity claims with scikit-learn / PyTorch / Stan.
 - **libquant** — Black-Scholes/Greeks/implied vol, performance
   metrics, next-bar backtest with costs/slippage, mean-variance
   (shrinkage covariance) and risk parity. Python binding pending.
-- **librl** (Phase 1) — bandits, MDP dynamic programming, tabular
-  TD, environments. Phase 2 (DQN/A2C/PPO on libml tensors) planned.
+- **librl** — bandits, MDP dynamic programming, tabular TD,
+  DQN/A2C/PPO (PPO solves CartPole 3/3 seeds; DQN 1/3, documented).
+  Phase 3 (continuous control DDPG/TD3/SAC) planned.
 - **libml** — tensor autodiff, NN/conv/attention/embedding/norms,
   classical ML, CART/random forest/gradient boosting, CV/metrics,
   scikit-learn-style Python binding.

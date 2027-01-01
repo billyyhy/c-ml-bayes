@@ -92,6 +92,64 @@ double rl_td0_eval(RlTabEnv *env, const int *policy, double *V, const RlTdConfig
 double rl_nstep_td_eval(RlTabEnv *env, const int *policy, double *V, const RlTdConfig *cfg, int n, RlRng *rng);
 double rl_td_lambda_eval(RlTabEnv *env, const int *policy, double *V, const RlTdConfig *cfg, double lambda, RlRng *rng);
 
+/* ---------- Deep RL (Phase 2) ---------- */
+/* CartPole: obs [x, x_dot, theta, theta_dot], actions 0=left 1=right,
+   reward +1/step, terminal |x|>2.4 or |theta|>12deg. No step cap in env
+   (trainers cap episodes; classic solved threshold uses 200-step cap). */
+int rl_env_cartpole(RlEnv *env);
+
+/* Generalized advantage estimation. dones[t]=1 if episode ended AFTER
+   step t (terminal, no bootstrap). last_value = V(s_n) for bootstrap
+   when final step is not terminal. adv/ret caller-allocated n. */
+void rl_gae(const double *rewards,const double *values,const int *dones,
+            double last_value,double gamma,double lambda,int n,
+            double *adv,double *ret);
+/* PPO clipped surrogate objective for one sample (to maximize):
+   min(ratio*adv, clip(ratio,1-eps,1+eps)*adv). */
+double rl_ppo_clipped_surrogate(double ratio,double adv,double clip_eps);
+/* Schulman k3 approx KL estimator from logratio=log(pi/pi_old):
+   (ratio-1)-logratio, unbiased, >=0 in expectation. */
+double rl_ppo_approx_kl(double logratio);
+
+typedef struct {
+    double eval_return;      /* greedy/stochastic eval mean after training */
+    double train_first;      /* mean return, first 10 finished episodes */
+    double train_last;       /* mean return, last 10 finished episodes */
+    int episodes; long steps;
+    double approx_kl, clip_frac; /* PPO final update; 0 otherwise */
+} RlTrainStats;
+
+typedef struct {
+    int hidden; double lr, gamma;
+    double eps0, eps1; long eps_decay_steps;
+    int buffer_size, batch, warmup, train_every;
+    int target_update;       /* hard update every N gradient steps; 0 => soft */
+    double tau;              /* soft update rate when target_update==0 */
+    int double_dqn;
+    long total_steps; int max_ep_steps, eval_episodes;
+    const double *obs_scale; /* optional per-dim divisors, or NULL */
+} RlDqnConfig;
+/* Trains DQN on env; returns eval mean return (greedy), stats filled. */
+double rl_dqn_train(RlEnv *env,const RlDqnConfig *cfg,RlRng *rng,RlTrainStats *stats);
+
+typedef struct {
+    int hidden; double lr, gamma, lambda;
+    double ent_coef, vf_coef, max_grad_norm;
+    int rollout;             /* steps per update */
+    long total_steps; int max_ep_steps, eval_episodes;
+    const double *obs_scale;
+} RlA2cConfig;
+double rl_a2c_train(RlEnv *env,const RlA2cConfig *cfg,RlRng *rng,RlTrainStats *stats);
+
+typedef struct {
+    int hidden; double lr, gamma, lambda;
+    double ent_coef, vf_coef, max_grad_norm, clip_eps;
+    int rollout, epochs, minibatch;
+    long total_steps; int max_ep_steps, eval_episodes;
+    const double *obs_scale;
+} RlPpoConfig;
+double rl_ppo_train(RlEnv *env,const RlPpoConfig *cfg,RlRng *rng,RlTrainStats *stats);
+
 #ifdef __cplusplus
 }
 #endif

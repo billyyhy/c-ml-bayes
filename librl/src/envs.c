@@ -1,6 +1,7 @@
 #include "rl.h"
 #include <stdlib.h>
 #include <string.h>
+#include <math.h>
 typedef struct { int w,h,cliff; int *walls; double slip; } GridCtx;
 static int grid_start(const GridCtx*g){ return (g->h-1)*g->w; }
 static int grid_goal(const GridCtx*g){ return g->cliff ? g->h*g->w-1 : g->w-1; } /* cliff: bottom-right; else top-right */
@@ -84,3 +85,24 @@ int rl_mdp_chain(RlMdp*m,int n,double slip,double gamma){
         rl_mdp_set(m,s,a,ns,p, ns==n-1?1.0:0.0); }
     return 0;
 }
+/* ---- CartPole (classic dynamics, gym constants) ---- */
+typedef struct { double s[4]; } CpCtx;
+static void cp_reset(RlEnv*e,RlRng*rng,double*obs){ CpCtx*c=e->ctx;
+    for(int i=0;i<4;i++){ c->s[i]=-0.05+0.1*rl_rng_uniform(rng); obs[i]=c->s[i]; } }
+static double cp_step(RlEnv*e,int a,RlRng*rng,double*obs,int*done){ (void)rng;
+    CpCtx*c=e->ctx; double x=c->s[0],xd=c->s[1],th=c->s[2],thd=c->s[3];
+    const double g=9.8,mc=1.0,mp=0.1,l=0.5,pml=mp*l,force_mag=10.0,tau=0.02;
+    double force=a?force_mag:-force_mag;
+    double costh=cos(th),sinth=sin(th);
+    double temp=(force+pml*thd*thd*sinth)/(mc+mp);
+    double thacc=(g*sinth-costh*temp)/(l*(4.0/3.0-mp*costh*costh/(mc+mp)));
+    double xacc=temp-pml*thacc*costh/(mc+mp);
+    x+=tau*xd; xd+=tau*xacc; th+=tau*thd; thd+=tau*thacc;
+    c->s[0]=x;c->s[1]=xd;c->s[2]=th;c->s[3]=thd;
+    for(int i=0;i<4;i++) obs[i]=c->s[i];
+    *done=(x<-2.4||x>2.4||th<-0.20943951||th>0.20943951);
+    return 1.0; }
+static void cp_destroy(RlEnv*e){ free(e->ctx); }
+int rl_env_cartpole(RlEnv*e){ CpCtx*c=calloc(1,sizeof *c); if(!c) return -1;
+    e->obs_dim=4; e->n_actions=2; e->ctx=c;
+    e->reset=cp_reset; e->step=cp_step; e->destroy=cp_destroy; return 0; }
