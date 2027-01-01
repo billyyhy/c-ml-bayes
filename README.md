@@ -35,7 +35,7 @@ See [docs/01-why-c.md](docs/01-why-c.md).
 | [`libbayes/`](libbayes/) | **Bayesian inference (flagship).** Autodiff; NUTS/HMC, MH, slice, Gibbs; ADVI, Laplace, simplified Pathfinder; GLM / robust-t / state-space / GP / mixture models; PSIS-LOO, WAIC, PPC, E-BFMI; SBC harness; transforms, MVN/LKJ, R-hat/ESS | Yes |
 | [`libml/`](libml/) | Tensor autodiff; NN/conv/attention/RNN/LSTM/GRU/transformer; classical ML (SVM, GP, GMM, naive Bayes, LDA/QDA, DBSCAN, isolation forest, t-SNE, k-means, PCA); CART / random forest / histogram GBM (XGBoost/LightGBM/CatBoost-style, native NaN + categorical, GOSS, EFB, OpenMP); preprocessing, pipelines, hyperparameter search; serialization; ONNX export | Yes |
 | [`librl/`](librl/) | Bandits, MDP dynamic programming, tabular TD, DQN/A2C/PPO, DDPG/TD3/SAC; gridworld, cliff walking, CartPole, Pendulum, LQR with analytic ground truth | Not yet |
-| [`libquant/`](libquant/) | Black-Scholes + Greeks + implied vol; performance metrics; no-lookahead backtest engine; mean-variance + risk parity | Not yet |
+| [`libquant/`](libquant/) | Vanilla + exotic options, SVI vol surface, Heston/Merton; metrics; single/multi-asset no-lookahead backtest; mean-variance + risk parity; algo core (Almgren-Chriss, Avellaneda-Stoikov, Kelly, VaR/ES) | Yes |
 | [`libts/`](libts/) | ACF/PACF, AR/ARMA, GARCH(1,1), Kalman filter/smoother, ADF test, forecasts with prediction intervals | Not yet |
 | [`libstats/`](libstats/) | Kaplan–Meier + CIs, log-rank, Cox PH (Efron ties, Breslow baseline), Weibull/lognormal censored MLE, R(t)/h(t)/mean life | Not yet |
 | [`libplot/`](libplot/) | SVG plotting: line/scatter/bar/diverging/histogram/KDE density/heatmap/error bars/CI bands/box; multi-panel, log axes, sequential + categorical journal palettes, direct labels | C API |
@@ -155,15 +155,26 @@ Details: [`librl/README.md`](librl/README.md).
 
 ### libquant — quantitative finance
 
-Black-Scholes + five Greeks + implied vol (error, not a plausible
-wrong number, when no solution exists); Sharpe/Sortino/drawdown/
-Calmar metrics; a backtest engine where lookahead is impossible by
+Black-Scholes + Greeks (incl. vanna/volga/charm) + implied vol
+(error, not a plausible wrong number, when no solution exists);
+exotic options (American binomial, barrier, Asian, lookback,
+digital), SVI vol surface with arbitrage checks, Heston/Merton,
+Dupire local vol; Sharpe/Sortino/drawdown/Calmar metrics;
+single/multi-asset backtest where lookahead is impossible by
 construction (signal at close, execution at next open, costs +
-slippage, full accounting); mean-variance and risk parity.
-Evidence: Hull textbook prices, put-call parity to 1e-10, exact
-cost arithmetic, no-lookahead test, analytic 2-asset solution.
-Limits: single-asset, bar-based, no corporate actions/margin/borrow
-cost, European options only, no Python binding yet.
+slippage, full accounting); mean-variance and risk parity; algo
+core mathematics — TWAP/VWAP/POV, Almgren-Chriss optimal execution,
+square-root impact, order-book analytics (microprice/OFI),
+Avellaneda-Stoikov market making, Kelly, VaR/ES; Python binding.
+Evidence: Hull textbook prices, put-call parity to 1e-10, barrier
+in+out parity exact, SVI recovery RMSE 5.5e-17, Heston/Merton
+degenerating to Black-Scholes, Almgren-Chriss vs numerical
+integration <1e-6, VaR/ES vs known normal values, multi-asset
+accounting identity every bar.
+Limits: bar-based, no corporate actions/margin/borrow cost,
+continuous-monitoring exotics, Monte Carlo stderr excludes
+discretisation bias, textbook algo models (no venue/latency/feed),
+research only — not a production trading system.
 Details: [`libquant/README.md`](libquant/README.md).
 
 ### libts — time series
@@ -288,9 +299,11 @@ scikit-learn／PyTorch／Stan 平起平坐，邊界老實寫明。
 - **librl**：bandits、DP、tabular TD、DQN/A2C/PPO、DDPG/TD3/SAC。
   全部 seed 報告：PPO CartPole 3/3、DQN 1/3；SAC 喺解析 LQR
   最優約 4% 之內。
-- **libquant**：Black-Scholes＋Greeks＋implied vol、績效指標、
-  next-bar 回測（lookahead 設計上不可能）、mean-variance＋risk
-  parity。限制：單資產、bar 級、歐式期權 only。
+- **libquant**：vanilla＋exotic 期權（美式/障礙/亞式/lookback）、
+  SVI vol surface、Heston/Merton、績效指標、單/多資產 next-bar
+  回測、mean-variance＋risk parity、algo 核心（Almgren-Chriss、
+  Avellaneda-Stoikov、Kelly、VaR/ES）、Python binding。限制：
+  bar 級、教科書模型、研究用途唔係生產交易系統。
 - **libts**：AR/ARMA、GARCH、Kalman、ADF、forecast interval
   （coverage 實測 0.943–0.951）。限制：無 seasonal/multivariate、
   Gaussian innovations。

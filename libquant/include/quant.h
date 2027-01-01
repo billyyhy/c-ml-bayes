@@ -1,7 +1,10 @@
 #ifndef QUANT_H
 #define QUANT_H
 /* libquant: quantitative finance in pure C (libm only).
-   Options pricing, performance metrics, backtest engine, portfolio optimization. */
+   Options (vanilla + exotic + vol surface), performance metrics,
+   single/multi-asset backtest, portfolio optimization, and algo-trading
+   core mathematics (execution, market making, Kelly, VaR/ES).
+   Research/education only; not a production trading system. */
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -61,4 +64,7 @@ int quant_risk_parity(const double *cov,int p,double *w_out);
 #ifdef __cplusplus
 }
 #endif
+#include "quant_options2.h"
+#include "quant_algo.h"
+#include "quant_multi.h"
 #endif

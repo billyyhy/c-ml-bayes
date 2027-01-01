@@ -11,9 +11,11 @@ is called done. No parity claims with scikit-learn / PyTorch / Stan.
   adaptive MH/slice/Gibbs, GLM/GP/state-space/mixture model library,
   PSIS-LOO/WAIC/PPC/E-BFMI model checking, generic SBC harness,
   constraint transforms, MVN/LKJ, R-hat/ESS, Python binding.
-- **libquant** — Black-Scholes/Greeks/implied vol, performance
-  metrics, next-bar backtest with costs/slippage, mean-variance
-  (shrinkage covariance) and risk parity. Python binding pending.
+- **libquant** — vanilla/exotic options, SVI/Heston/Merton/Dupire,
+  performance metrics, single/multi-asset next-bar backtest,
+  mean-variance and risk parity, algo core (Almgren-Chriss,
+  Avellaneda-Stoikov, Kelly, VaR/ES, order-book analytics),
+  Python binding.
 - **librl** — bandits, MDP dynamic programming, tabular TD,
   DQN/A2C/PPO (PPO solves CartPole 3/3 seeds; DQN 1/3, documented),
   DDPG/TD3/SAC continuous control (SAC within ~3% of analytic LQR
@@ -42,7 +44,7 @@ is called done. No parity claims with scikit-learn / PyTorch / Stan.
 
 ## Planned (candidates, by need)
 
-- Python bindings for libquant / librl / libts / libstats
+- Python bindings for librl / libts / libstats
 - libml: concat/slice tensor ops, UMAP, SVM multiclass, GP ARD
 - Examples gallery (each example runnable, output checked)
 - libbayes: GP inducing-point approximation, moment-matching LOO,
