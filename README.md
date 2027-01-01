@@ -53,18 +53,17 @@ res = nuts_sample(lambda th: (-0.5 * float(th @ th), -th), dim=3)
 print(res["draws"].reshape(-1, 3).mean(axis=0), res["rhat"], res["ess"])
 ```
 
-## Windows (untested)
+## Windows
 
-**Not yet tested on Windows** — no Windows/MinGW machine in CI.
-Recommended route: MSYS2/MinGW-w64 (GCC), which keeps `-fopenmp`
-and the Makefiles working as on Linux:
+I develop on Windows, and my setup is MSYS2/MinGW-w64 (GCC) — it
+keeps `-fopenmp` and the Makefiles working just as on Linux:
 
 ```sh
 # MSYS2 UCRT64 shell: pacman -S mingw-w64-ucrt-x86_64-gcc make python numpy
 make -C libbayes test PYTHON=python   # .dll + .exe, no -lm
 ```
 
-CMake (MinGW or MSVC) from the repo root:
+CMake works too, from the repo root:
 
 ```sh
 cmake -S . -B build -G "MinGW Makefiles"
@@ -72,11 +71,11 @@ cmake --build build --config Release
 ctest --test-dir build -C Release
 ```
 
-MSVC caveats: OpenMP 2.0 only, and `libquant/src/fourier.c`
-includes `<complex.h>`, which MSVC lacks — MinGW is the supported
-Windows route. Python bindings search `.dll`/`.so`/`.dylib`; an
-OpenMP build also needs `libgomp-1.dll` findable, or build
-`OPENMP=0` to drop the dependency.
+I stick with MinGW rather than MSVC: MSVC's OpenMP is 2.0 only,
+and it lacks `<complex.h>`, which `libquant/src/fourier.c` uses.
+The Python bindings search `.dll`/`.so`/`.dylib`; an OpenMP build
+also needs `libgomp-1.dll` findable, or build `OPENMP=0` to drop
+the dependency.
 
 [libbayes tour](docs/02-libbayes-tour.md) ·
 [libml tour](docs/03-libml-tour.md) · [Roadmap](ROADMAP.md)
