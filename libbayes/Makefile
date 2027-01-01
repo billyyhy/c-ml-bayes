@@ -21,7 +21,7 @@ test_phase3: tests/test_phase3.c libbayes.a
 	$(CC) $(CFLAGS) $< libbayes.a -lm -o $@
 test_phase4: tests/test_phase4.c libbayes.a
 	$(CC) $(CFLAGS) $< libbayes.a -lm -o $@
-test: test_bayes test_nuts test_phase3 test_phase4
+test: test_bayes test_nuts test_phase3 test_phase4 libbayes.so
 	./test_bayes && ./test_nuts && ./test_phase3 && ./test_phase4
 clean:
 	rm -f src/bayes.o src/nuts.o src/transforms.o src/matrix.o src/models.o libbayes.a test_bayes test_nuts test_phase3 test_phase4
