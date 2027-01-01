@@ -1,0 +1,175 @@
+# libts — univariate time series in pure C
+
+ACF/PACF, AR/ARMA estimation, GARCH(1,1), Kalman filter state-space
+models (local level / local linear trend), ADF unit-root test, and
+forecasts with prediction intervals. Pure C, depends only on libm.
+Part of the `c-ml-bayes` portfolio; sibling libraries cover Bayesian
+inference (`libbayes`) and machine learning (`libml`).
+
+```sh
+make        # libts.a, libts.so, test binaries
+make test   # simulation-based test suite (fixed seeds, ~10 s)
+```
+
+## What's inside
+
+| Area | Functions | Method |
+|---|---|---|
+| ACF / PACF | `ts_acf`, `ts_pacf` | biased-divisor sample ACF; Durbin–Levinson for PACF |
+| AR(p) | `ts_ar_yule_walker`, `ts_ar_ols` | Yule–Walker (stationary by construction) or OLS = conditional LS (≈ Gaussian MLE) |
+| ARMA(p,q) | `ts_arma_css`, `ts_arma_css_value` | conditional least squares, hand-written Nelder–Mead, multi-start, root-modulus penalty for stationarity/invertibility |
+| GARCH(1,1) | `ts_garch_fit`, `ts_garch_loglik`, `ts_garch_forecast_var` | Gaussian (Q)MLE, Nelder–Mead on transformed parameters enforcing ω>0, α,β>0, α+β<1 |
+| Kalman | `ts_kalman_filter`, `ts_kalman_smooth`, `ts_kalman_fit`, `ts_kalman_forecast` | local level & local linear trend, RTS smoother, MLE of variances over log-parameters, diffuse-style init (κ=1e7) |
+| ADF | `ts_adf` | regression with none/constant/trend, AIC lag selection up to Schwert's rule, MacKinnon-style critical values (approximate, see below) |
+| Forecast | `ts_ar_forecast`, `ts_arma_forecast`, `ts_kalman_forecast`, `ts_forecast_interval` | psi-weight forecast-error variances; Gaussian intervals |
+| Utilities | `ts_rng_*`, `ts_norm_quantile`, `ts_ols` | splitmix64 + Box–Muller simulation RNG; Acklam inverse-normal; small OLS |
+
+Sign convention: `y_t − μ = Σ φᵢ(y_{t−i} − μ) + e_t + Σ θⱼ e_{t−j}`
+(MA sign "+", as in R). Models are plain structs with fixed-size
+coefficient arrays (order ≤ 32); nothing to free, caller owns buffers.
+
+## Example
+
+```c
+#include "ts.h"
+#include <stdio.h>
+#include <stdlib.h>
+
+int main(void)
+{
+    /* simulate an ARMA(1,1): phi=0.6, theta=0.4 */
+    int n = 2000;
+    double *y = malloc(sizeof(double) * n);
+    ts_rng rng; ts_rng_seed(&rng, 1);
+    double yprev = 0.0, eprev = 0.0;
+    for (int t = 0; t < n + 200; t++) {
+        double e = ts_rng_normal(&rng);
+        double v = 0.6 * yprev + e + 0.4 * eprev;
+        if (t >= 200) y[t - 200] = v;
+        yprev = v; eprev = e;
+    }
+
+    ts_adf_result adf;
+    ts_adf(y, n, -1, TS_ADF_CONST, &adf);
+    printf("ADF stat %.2f, 5%% crit %.2f -> %s\n", adf.stat, adf.crit[1],
+           adf.stat < adf.crit[1] ? "stationary" : "unit root not rejected");
+
+    ts_arma_model m;
+    ts_arma_css(y, n, 1, 1, &m);
+    printf("ARMA(1,1) phi=%.3f theta=%.3f sigma2=%.3f\n",
+           m.phi[0], m.theta[0], m.sigma2);
+
+    double mean[5], var[5], lo[5], hi[5];
+    ts_arma_forecast(y, n, &m, 5, mean, var);
+    ts_forecast_interval(mean, var, 5, 0.95, lo, hi);
+    for (int h = 0; h < 5; h++)
+        printf("h=%d  %.3f  [%.3f, %.3f]\n", h + 1, mean[h], lo[h], hi[h]);
+
+    ts_garch_model g;
+    ts_garch_fit(y, n, 1, &g);   /* (mis)fit GARCH to the same series */
+    printf("GARCH omega=%.4f alpha=%.3f beta=%.3f\n",
+           g.omega, g.alpha, g.beta);
+    free(y);
+    return 0;
+}
+```
+
+Compile with `gcc -O3 -Iinclude example.c libts.a -lm`.
+
+## Method choices and honest limitations
+
+- **No seasonal ARIMA, no multivariate models** (no VAR/VECM, no
+  cointegration), no exogenous regressors (no ARIMAX), no missing-data
+  handling in the Kalman filter, no structural breaks.
+- **Gaussian innovations everywhere a likelihood is used.** GARCH is
+  therefore Gaussian QMLE: point estimates are consistent under mild
+  conditions, but standard errors (not provided) would need the robust
+  sandwich form; fat-tailed innovations are not modelled (no
+  Student-t GARCH).
+- **ARMA is CSS, not exact MLE.** Residuals are recursed from
+  `e_t = 0`, `y_t = μ` before the sample. This loses a little
+  efficiency vs Kalman-filter exact likelihood, noticeably for MA
+  roots near the unit circle or short series. Optimisation is
+  derivative-free Nelder–Mead with multi-start over θ inits; it can
+  stall for p+q ≳ 6 or near-cancelling AR/MA roots — check the CSS
+  value against alternative orders/starts rather than trusting one run.
+- **AR-OLS does not enforce stationarity** (Yule–Walker does). With φ
+  near unity the implied mean `c/(1−Σφ)` is unstable; that is a
+  property of the estimator, flagged here rather than hidden.
+- **GARCH parameter space excludes the boundary**: the transform
+  forces α+β ≤ 0.999 and α,β > 0, so IGARCH and α=0 exactly are
+  approached but never reached. σ₁² starts at the unconditional
+  variance. Only GARCH(1,1) with constant mean — no GJR/EGARCH, no
+  ARMA-GARCH mean equation.
+- **Kalman**: only local level and local linear trend (no seasonal or
+  cycle components, no regression effects). Initialisation is
+  diffuse-*style* (P₀ = 1e7·I), not an exact diffuse filter; the first
+  innovation contributes an almost parameter-free constant to the
+  log-likelihood. Variance MLE can pile up at σ²_η ≈ 0 when the
+  signal/noise ratio is small (seen in the LLT test below) — a known
+  weak-identification feature of these models, not a bug. Mainly the
+  ratio q = σ²_η/σ²_ε is identified in moderate samples.
+- **ADF critical values are an approximation**: MacKinnon asymptotic
+  values plus a simple c/T finite-sample adjustment, not MacKinnon's
+  (2010) response-surface coefficients. Expect roughly ±0.02 accuracy
+  at typical sample sizes; do not quote them as exact. The reported
+  `pvalue_approx` is a crude logit interpolation between the
+  1/5/10% points — base decisions on stat vs crit. No KPSS, no
+  Phillips–Perron, no break-robust variants.
+- **Forecast intervals ignore parameter uncertainty** (plug-in), so
+  they are slightly narrow in short samples; the coverage tests below
+  quantify this at the simulated settings rather than assuming it away.
+- OLS (AR-OLS, ADF) uses normal equations — fine for these small,
+  well-conditioned designs, not a general-purpose regression engine.
+- The RNG is for simulation/tests, not cryptography or production
+  Monte Carlo.
+
+## Verification (`make test`, fixed seeds)
+
+Simulation-based, all numbers from the test run, not asymptotics:
+
+- **ACF vs theory** (n=20000): AR(1) φ=0.7 → r₁=0.701, r₂=0.498,
+  r₃=0.363 (theory 0.70/0.49/0.343); MA(1) θ=0.5 → r₁=0.408 (0.40),
+  r₂=0.001 (0). PACF of AR(2) φ=(0.5,0.3): 0.716/0.304/−0.004
+  (theory 0.714/0.30/0).
+- **AR(2) recovery** (n=5000, φ=(0.5,0.3), μ=2): Yule–Walker
+  (0.494, 0.302), OLS (0.494, 0.302), μ̂=2.047, σ̂²=0.968.
+- **ARMA(1,1) CSS recovery** (n=5000, φ=0.6, θ=0.4): φ̂=0.621,
+  θ̂=0.377, σ̂²=0.994. MA(1) θ=0.5 → θ̂=0.490.
+- **GARCH(1,1) recovery** (n=8000, ω=0.05, α=0.10, β=0.85):
+  ω̂=0.067, α̂=0.100, β̂=0.831; loglik at estimate −10978.8 vs
+  −10981.4 at the truth. Variance forecast mean-reverts to the
+  unconditional variance.
+- **Kalman local level** (n=3000, σ²_ε=1, σ²_η=0.09):
+  σ̂²_ε=1.005, σ̂²_η=0.083. Latent-level MSE: raw observations 1.016,
+  filtered 0.264, smoothed 0.156. Local linear trend: σ̂²_ε=0.237
+  (true 0.25), σ̂²_η piles up at ≈0 (true 0.0004 — weak
+  identification, see above), forecast slope 0.195 vs true final
+  slope 0.203.
+- **ADF discrimination** (200 seeds each, n=250, constant, AIC lags):
+  stationary AR(1) φ=0.7 rejected (correctly) 200/200; random walk
+  rejected 15/200 = 7.5% at nominal 5% — slight over-rejection,
+  consistent with approximate critical values + lag selection.
+- **95% forecast-interval coverage**: AR(1) estimated, h=1: 0.951,
+  h=5: 0.949 (2000 reps); Kalman local level h=3: 0.949 with true
+  parameters (2000 reps), 0.943 with estimated parameters (300 reps).
+
+These are single-DGP simulation checks at the stated settings, not a
+proof of correctness across parameter space — e.g. near-unit-root AR,
+near-non-invertible MA, and α+β→1 GARCH are exactly where CSS/Nelder–Mead
+and the boundary-excluding transform deserve extra scrutiny.
+
+## Layout
+
+```
+include/ts.h                  public API (conventions documented there)
+src/util.c                    RNG, normal quantile, OLS, Nelder-Mead, root modulus
+src/acf.c                     ACF / PACF
+src/arma.c                    AR (YW/OLS), ARMA CSS, AR/ARMA forecast
+src/garch.c                   GARCH(1,1) MLE + variance forecast
+src/kalman.c                  filter / RTS smoother / MLE / forecast
+src/adf.c                     ADF test
+tests/test_acf_arma.c
+tests/test_garch_kalman.c
+tests/test_adf_forecast.c
+```

@@ -1,6 +1,6 @@
 # c-ml-bayes
 
-Four dependency-free C libraries for machine learning and Bayesian
+Six dependency-free C libraries for machine learning and Bayesian
 inference — built from scratch, verified layer by layer, with Python
 bindings for everyday use.
 
@@ -14,6 +14,8 @@ documented in each library's README.
 | [`libbayes/`](libbayes/) | Reverse-mode autodiff, NUTS sampler (dual-averaging step size, diagonal/dense mass matrix), constraint transforms with Jacobians, MVN/LKJ, R-hat/ESS diagnostics, hierarchical logistic model |
 | [`libquant/`](libquant/) | Black-Scholes + Greeks + implied vol, performance metrics, event-driven backtest (next-bar execution, costs/slippage), mean-variance + risk parity |
 | [`librl/`](librl/) | Reinforcement learning: bandits (UCB, Thompson), MDP dynamic programming, tabular TD, DQN/A2C/PPO, DDPG/TD3/SAC, CartPole/Pendulum/LQR environments |
+| [`libts/`](libts/) | Time series: ACF/PACF, AR/ARMA, GARCH(1,1), Kalman filter/smoother, ADF test, forecasts with intervals |
+| [`libstats/`](libstats/) | Survival & reliability: Kaplan-Meier, log-rank, Cox PH (Efron ties), Weibull/lognormal censored MLE, MTBF |
 | [`libml/`](libml/) | Tensor autodiff, NN layers (conv2d, attention, embedding, layernorm, batchnorm, dropout), classical ML (linear/logistic/ridge, k-means, PCA), CART / random forest / gradient boosting, cross-validation and metrics |
 
 Both depend only on `libm`. Python bindings (ctypes, scikit-learn-style
@@ -25,6 +27,8 @@ Both depend only on `libm`. Python bindings (ctypes, scikit-learn-style
 cd libbayes && make test     # autodiff, NUTS, SBC, transforms, MVN/LKJ
 cd ../libquant && make test  # options, metrics, backtest, portfolio
 cd ../librl && make test     # bandits, DP, TD, cliff walking
+cd ../libts && make test     # ARMA, GARCH, Kalman, ADF
+cd ../libstats && make test  # KM, Cox, Weibull
 cd ../libml && make test     # tensor, classical, trees, deep layers, Python
 ```
 

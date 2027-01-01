@@ -1,0 +1,242 @@
+/*
+ * libts -- univariate time-series analysis in pure C (libm only).
+ *
+ * Models / sign conventions
+ * -------------------------
+ * ARMA(p,q):  y_t - mu = sum_i phi_i (y_{t-i} - mu)
+ *                        + e_t + sum_j theta_j e_{t-j},   e_t ~ (0, sigma2)
+ *             (MA sign is "+", as in R's arima; note some texts use "-".)
+ * GARCH(1,1): y_t = mu + e_t,  e_t = sigma_t z_t,  z_t ~ N(0,1),
+ *             sigma_t^2 = omega + alpha e_{t-1}^2 + beta sigma_{t-1}^2.
+ * Local level:        y_t = mu_t + eps_t,  mu_{t+1} = mu_t + eta_t.
+ * Local linear trend: y_t = mu_t + eps_t,  mu_{t+1} = mu_t + nu_t + eta_t,
+ *                                          nu_{t+1} = nu_t + zeta_t.
+ * All innovations are Gaussian where a likelihood is used.
+ *
+ * Return convention: 0 on success, negative on bad input / failure.
+ * Caller owns all buffers; models are plain structs (fixed-size arrays,
+ * order capped at TS_MAX_ORDER) so there is nothing to free.
+ */
+#ifndef TS_H
+#define TS_H
+
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define TS_MAX_ORDER 32
+
+/* ---------------- RNG (for simulation / tests) ---------------- */
+/* splitmix64 core + Box-Muller normals. Deterministic given the seed;
+ * not cryptographic, not a substitute for a vetted RNG in production
+ * Monte Carlo -- adequate for simulation checks. */
+typedef struct {
+    uint64_t state;
+    double spare;
+    int has_spare;
+} ts_rng;
+
+void   ts_rng_seed(ts_rng *r, uint64_t seed);
+double ts_rng_uniform(ts_rng *r);          /* [0,1) */
+double ts_rng_normal(ts_rng *r);           /* N(0,1) */
+
+/* Inverse standard-normal CDF (Acklam's rational approximation,
+ * |error| < ~1e-9 in the central region). p must be in (0,1). */
+double ts_norm_quantile(double p);
+
+/* ---------------- descriptive ---------------- */
+double ts_mean(const double *y, int n);
+double ts_var(const double *y, int n);     /* sample variance, /(n-1) */
+
+/* Sample ACF (biased divisor n, the usual textbook estimator, which keeps
+ * the Toeplitz matrix positive semidefinite).
+ * acf_out[0..max_lag] gets r_0..r_max_lag (r_0 = 1).
+ * acvf_out may be NULL; otherwise gets c_0..c_max_lag. */
+int ts_acf(const double *y, int n, int max_lag, double *acf_out,
+           double *acvf_out);
+
+/* Sample PACF via Durbin-Levinson recursion on the sample ACF.
+ * pacf_out[0..max_lag]: pacf_out[0] = 1, pacf_out[k] = phi_{k,k}. */
+int ts_pacf(const double *y, int n, int max_lag, double *pacf_out);
+
+/* ---------------- generic OLS ---------------- */
+/* X is row-major n x k. beta_out[k], se_out[k] (may be NULL),
+ * resid_out[n] (may be NULL). *sigma2_out (may be NULL) = RSS/(n-k).
+ * Solved via normal equations + Gauss-Jordan; fine for the small,
+ * well-conditioned designs here (ADF / AR-OLS), not for ill-conditioned
+ * large designs. */
+int ts_ols(const double *X, const double *y, int n, int k,
+           double *beta_out, double *se_out, double *resid_out,
+           double *sigma2_out);
+
+/* ---------------- AR(p) ---------------- */
+typedef struct {
+    int p;
+    double mean;                 /* unconditional mean mu */
+    double intercept;            /* c = mu * (1 - sum phi) */
+    double phi[TS_MAX_ORDER];
+    double sigma2;               /* innovation variance estimate */
+    double aic, bic;             /* Gaussian, on the estimation sample */
+    int nobs;                    /* observations used */
+} ts_ar_model;
+
+/* Yule-Walker: solves R phi = r from the sample ACF (Durbin-Levinson),
+ * mean = sample mean. Guarantees a stationary fit when the sample ACF
+ * is valid, at some efficiency cost vs OLS/MLE. */
+int ts_ar_yule_walker(const double *y, int n, int p, ts_ar_model *out);
+
+/* Conditional least squares = OLS of y_t on (1, y_{t-1..t-p}),
+ * t = p..n-1. Approximately MLE for Gaussian AR; does not enforce
+ * stationarity (check the roots if p is large / phi near unity). */
+int ts_ar_ols(const double *y, int n, int p, ts_ar_model *out);
+
+/* ---------------- ARMA(p,q) by conditional least squares ---------------- */
+typedef struct {
+    int p, q;
+    double mean;
+    double phi[TS_MAX_ORDER];
+    double theta[TS_MAX_ORDER];
+    double sigma2;               /* CSS / nobs */
+    double css;                  /* conditional sum of squares */
+    double aic, bic;
+    int nobs;
+} ts_arma_model;
+
+/* Conditional least squares: residuals recursed from e_t = 0 and
+ * y_t = mean before the sample, minimised over (mean, phi, theta)
+ * with a hand-written Nelder-Mead (multi-start over theta inits).
+ * Stationarity / invertibility are enforced by a penalty based on the
+ * smallest polynomial-root modulus (Durand-Kerner).
+ * Limitations: CSS is not exact MLE (no Kalman-filter likelihood), so
+ * it loses a little efficiency, noticeably for MA roots near the unit
+ * circle or short series; Nelder-Mead is derivative-free and can stall
+ * in higher orders -- treat p+q > ~6 with suspicion and check the CSS
+ * surface / try other starts. */
+int ts_arma_css(const double *y, int n, int p, int q, ts_arma_model *out);
+
+/* CSS of a given parameter set (also used internally). Returns a large
+ * penalty value if non-stationary / non-invertible. */
+double ts_arma_css_value(const double *y, int n, const ts_arma_model *m);
+
+/* Forecast h steps ahead. mean_out[h], var_out[h] (forecast-error
+ * variance, parameter uncertainty ignored -- intervals are therefore
+ * slightly narrow in short samples). Psi-weight recursion. */
+int ts_arma_forecast(const double *y, int n, const ts_arma_model *m,
+                     int h, double *mean_out, double *var_out);
+int ts_ar_forecast(const double *y, int n, const ts_ar_model *m,
+                   int h, double *mean_out, double *var_out);
+
+/* ---------------- GARCH(1,1) Gaussian MLE ---------------- */
+typedef struct {
+    double mean;                 /* constant conditional mean mu */
+    double omega, alpha, beta;
+    double loglik;
+    int nobs;
+} ts_garch_model;
+
+/* Gaussian (quasi-)MLE via Nelder-Mead on transformed parameters:
+ * omega = exp(u) > 0; alpha+beta = 0.999*sigmoid(v) < 1 and
+ * alpha = (alpha+beta)*sigmoid(w), so alpha,beta > 0 and the process
+ * is covariance-stationary by construction. Consequences: IGARCH
+ * (alpha+beta = 1) and alpha = 0 / beta = 0 exactly are outside the
+ * parameter space (can be approached arbitrarily closely).
+ * sigma_1^2 is set to the unconditional variance omega/(1-alpha-beta).
+ * If estimate_mean is 0, mu is fixed at the sample mean. */
+int ts_garch_fit(const double *y, int n, int estimate_mean,
+                 ts_garch_model *out);
+
+/* Gaussian log-likelihood; sigma2_out (may be NULL) gets the filtered
+ * conditional variances sigma_t^2 for t = 0..n-1. */
+double ts_garch_loglik(const double *y, int n, double mean,
+                       double omega, double alpha, double beta,
+                       double *sigma2_out);
+
+/* h-step conditional-variance forecast given the last filtered
+ * variance and last residual e_T = y_T - mu. Mean-reverts to
+ * omega/(1-alpha-beta). var_out[h]. */
+int ts_garch_forecast_var(const ts_garch_model *m, double last_sigma2,
+                          double last_resid, int h, double *var_out);
+
+/* ---------------- Kalman filter / state-space ---------------- */
+typedef struct {
+    int trend;                   /* 0 = local level, 1 = local linear trend */
+    double sigma_eps2;           /* observation variance */
+    double sigma_eta2;           /* level disturbance variance */
+    double sigma_zeta2;          /* slope disturbance variance (trend only) */
+    double loglik;               /* filled by filter / fit */
+} ts_kalman_model;
+
+/* Diffuse-style initialisation: a_0 = (y_0, 0), P_0 = kappa I with
+ * kappa = 1e7. The first innovation then contributes an almost
+ * parameter-free constant to the log-likelihood, so MLE comparisons
+ * are unaffected to O(1/kappa); it is not an exact diffuse filter.
+ *
+ * ts_kalman_filter outputs (any may be NULL):
+ *   a_filt  n x m filtered state E[alpha_t | y_1..t]  (m = 1 or 2)
+ *   p_filt  n x m filtered state variances (diagonal of P_{t|t})
+ *   innov   n one-step prediction errors v_t
+ *   innov_var n innovation variances F_t
+ * *loglik_out (may be NULL) gets the Gaussian log-likelihood. */
+int ts_kalman_filter(const double *y, int n, const ts_kalman_model *m,
+                     double *a_filt, double *p_filt,
+                     double *innov, double *innov_var,
+                     double *loglik_out);
+
+/* Rauch-Tung-Striebel smoother: a_smooth n x m, p_smooth n x m
+ * (diagonal of smoothed state covariance). Either may be NULL, but
+ * at least one should be given. */
+int ts_kalman_smooth(const double *y, int n, const ts_kalman_model *m,
+                     double *a_smooth, double *p_smooth);
+
+/* MLE of the variance parameters by Nelder-Mead over log-variances,
+ * multi-start over signal/noise ratios. Note the well-known weak
+ * identification: in a local-level model mainly the ratio
+ * q = sigma_eta2/sigma_eps2 is pinned down in moderate samples, and
+ * estimates can pile up near sigma_eta2 = 0 when the true q is small. */
+int ts_kalman_fit(const double *y, int n, int trend, ts_kalman_model *out);
+
+/* h-step forecast from the end of the sample: mean_out[h], var_out[h]
+ * (includes observation noise; parameter uncertainty ignored). */
+int ts_kalman_forecast(const double *y, int n, const ts_kalman_model *m,
+                       int h, double *mean_out, double *var_out);
+
+/* ---------------- ADF unit-root test ---------------- */
+enum { TS_ADF_NONE = 0, TS_ADF_CONST = 1, TS_ADF_TREND = 2 };
+
+typedef struct {
+    double stat;                 /* t-statistic on gamma (y_{t-1} coef) */
+    double gamma;
+    double crit[3];              /* 1%, 5%, 10% critical values */
+    double pvalue_approx;        /* crude interpolation, see below */
+    int lags;
+    int nobs;
+    int trend_type;
+} ts_adf_result;
+
+/* Augmented Dickey-Fuller regression
+ *   dy_t = [a (+ b t)] + gamma y_{t-1} + sum_{i=1..lags} d_i dy_{t-i} + e_t
+ * H0: gamma = 0 (unit root). Reject when stat < crit.
+ * lags < 0 selects the lag order by AIC over 0..floor(12 (n/100)^(1/4))
+ * (Schwert's rule as the maximum), candidates on a common sample.
+ * Critical values: MacKinnon asymptotic values with a simple
+ * c/T finite-sample adjustment (response-surface style). This is an
+ * approximation to MacKinnon's (2010) tables, good to roughly
+ * +/-0.02 at the sample sizes in the tests -- do not quote them as
+ * exact MacKinnon values. pvalue_approx interpolates crudely between
+ * the 1/5/10% points in logit space and is only a rough guide;
+ * base decisions on stat vs crit. */
+int ts_adf(const double *y, int n, int lags, int trend_type,
+           ts_adf_result *out);
+
+/* ---------------- forecast intervals ---------------- */
+/* Symmetric Gaussian interval at the given level (e.g. 0.95) from
+ * forecast means/variances: lo_out[h], hi_out[h]. */
+int ts_forecast_interval(const double *mean, const double *var, int h,
+                         double level, double *lo_out, double *hi_out);
+
+#ifdef __cplusplus
+}
+#endif
+#endif /* TS_H */

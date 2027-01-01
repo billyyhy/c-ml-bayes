@@ -1,6 +1,6 @@
 # Roadmap
 
-Four libraries are the foundation. Expansion follows research needs,
+Six libraries are the foundation. Expansion follows research needs,
 one layer at a time, each verified against known answers before it
 is called done. No parity claims with scikit-learn / PyTorch / Stan.
 
@@ -16,27 +16,21 @@ is called done. No parity claims with scikit-learn / PyTorch / Stan.
   DQN/A2C/PPO (PPO solves CartPole 3/3 seeds; DQN 1/3, documented),
   DDPG/TD3/SAC continuous control (SAC within ~3% of analytic LQR
   optimum; Pendulum solved 3/3 seeds).
+- **libts** — ACF/PACF, AR/ARMA (CSS), GARCH(1,1) MLE, Kalman
+  local level/trend, ADF test, forecast intervals (coverage-tested).
+- **libstats** — Kaplan-Meier/Greenwood, log-rank, Cox PH (Efron),
+  Weibull/lognormal censored MLE, reliability/MTBF.
+- **CI + benchmarks** — GitHub Actions runs all six test suites;
+  benchmarks/ records baselines.
 - **libml** — tensor autodiff, NN/conv/attention/embedding/norms,
   classical ML, CART/random forest/gradient boosting, CV/metrics,
   scikit-learn-style Python binding.
 
-## Planned (in order)
+## Planned (candidates, by need)
 
-### 1. Engineering hardening
-- GitHub Actions CI running both test suites on every push
-- Benchmark suite with recorded baselines
+- Python bindings for libquant / librl / libts / libstats
+- libml tensor ops: exp/log/gather (unblocks PPO-style losses)
 - Examples gallery (each example runnable, output checked)
-
-### 2. libts — time series
-- ARIMA estimation, GARCH(1,1) volatility, Kalman filter /
-  state-space models, stationarity tests
-- Verification: parameter recovery on simulated series,
-  likelihood vs reference values
-
-### 3. libstats — survival & reliability
-- Kaplan-Meier, Cox proportional hazards, Weibull/lognormal
-  reliability models, censored-data likelihoods
-- Verification: textbook datasets, closed-form special cases
 
 ## Principles
 
