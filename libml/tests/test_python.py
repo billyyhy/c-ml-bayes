@@ -186,6 +186,69 @@ ob = libml.HistGradientBoostingRegressor(
 check("HistGBM oblivious/reg_alpha/min_child_weight/max_delta_step R2>0.7",
       ob.score(Xh, yh) > 0.7)
 
+# ---- GOSS / EFB / ONNX ----
+import os, tempfile
+grad = rng3.normal(size=1000)
+idx_g, w_g = libml.goss_sample(grad, top_rate=0.2, other_rate=0.1, seed=5)
+check("goss_sample count/weights", len(idx_g) == 300
+      and np.all(w_g[:200] == 1.0) and np.allclose(w_g[200:], 8.0))
+check("goss_sample keeps largest |grad|",
+      np.min(np.abs(grad[idx_g[:200]])) >=
+      np.max(np.abs(np.delete(grad, idx_g))))
+try:
+    libml.HistGradientBoostingRegressor(goss=True, subsample=0.5)
+    check("goss+subsample raises", False)
+except ValueError:
+    check("goss+subsample raises", True)
+goss_m = libml.HistGradientBoostingRegressor(
+    n_estimators=100, goss=True, seed=3).fit(Xh, yh)
+check("HistGBM GOSS R2>0.8", goss_m.score(Xh, yh) > 0.8)
+
+# one-hot groups + dense: EFB 26 -> 5
+rng_e = np.random.default_rng(9)
+n_e = 4000
+Xe = np.zeros((n_e, 26)); ye = np.zeros(n_e)
+eff = rng_e.uniform(-2, 2, 24)
+off = 0
+for gsz in (10, 8, 6):
+    c = rng_e.integers(0, gsz, n_e)
+    Xe[np.arange(n_e), off + c] = 1.0
+    ye += eff[off + c]
+    off += gsz
+Xe[:, 24] = rng_e.normal(size=n_e); Xe[:, 25] = rng_e.normal(size=n_e)
+ye += 1.5 * Xe[:, 24] - Xe[:, 25]**2 + 0.3 * rng_e.normal(size=n_e)
+efb_t = libml.ExclusiveFeatureBundling().fit(Xe)
+check("EFB transformer 26->5", efb_t.n_bundles_ == 5
+      and efb_t.transform(Xe).shape == (n_e, 5))
+efb_m = libml.HistGradientBoostingRegressor(
+    n_estimators=200, efb=True, seed=3).fit(Xe, ye)
+check("HistGBM EFB bundled + R2>0.85",
+      efb_m.n_bundled_features_ == 5 and efb_m.score(Xe, ye) > 0.85)
+check("HistGBM EFB importances length d",
+      len(efb_m.feature_importances_) == 26
+      and abs(efb_m.feature_importances_.sum() - 1) < 1e-9)
+
+with tempfile.TemporaryDirectory() as td:
+    p1 = os.path.join(td, "gbm.onnx")
+    goss_m.export_onnx(p1)
+    data = open(p1, "rb").read()
+    check("GBM export_onnx TreeEnsembleRegressor bytes",
+          b"TreeEnsembleRegressor" in data and b"ai.onnx.ml" in data
+          and len(data) > 1000)
+    try:
+        efb_m.export_onnx(os.path.join(td, "efb.onnx"))
+        check("EFB export_onnx raises", False)
+    except ValueError:
+        check("EFB export_onnx raises", True)
+    mlp_m = libml.MLPClassifier(hidden_layer_sizes=(8,), epochs=200,
+                                seed=3).fit(Xd, yd)
+    p2 = os.path.join(td, "mlp.onnx")
+    mlp_m.export_onnx(p2)
+    data2 = open(p2, "rb").read()
+    check("MLP export_onnx Gemm/Tanh/Softmax bytes",
+          b"Gemm" in data2 and b"Tanh" in data2 and b"Softmax" in data2)
+
+
 # integration pipeline libml + libbayes
 from libml_libbayes_pipeline import main as pipeline
 out = pipeline()

@@ -260,7 +260,14 @@ class GradientBoostingRegressor(_HandleModel):
     def score(self, X, y): return r2_score(y, self.predict(X))
 
 # ---------------- MLP (C helper) ----------------
-class MLPClassifier(_HandleModel):
+class _MlpExport:
+    def export_onnx(self, path):
+        """Export to ONNX (Gemm/Tanh[/Softmax], float32)."""
+        rc = _lib.ml_mlp_export_onnx(self._h, str(path).encode())
+        if rc != 0: raise ValueError("ONNX export failed")
+        return path
+
+class MLPClassifier(_MlpExport, _HandleModel):
     _free = "ml_mlp_free"
     def __init__(self, hidden_layer_sizes=(32,), lr=0.01, epochs=500, l2=0.0,
                  seed=2027):
@@ -281,7 +288,7 @@ class MLPClassifier(_HandleModel):
     def predict(self, X): return self.predict_proba(X).argmax(1)
     def score(self, X, y): return accuracy_score(y, self.predict(X))
 
-class MLPRegressor(_HandleModel):
+class MLPRegressor(_MlpExport, _HandleModel):
     _free = "ml_mlp_free"
     def __init__(self, hidden_layer_sizes=(32,), lr=0.01, epochs=500, l2=0.0,
                  seed=2027):
@@ -534,7 +541,9 @@ class _HistGbmConfig(ctypes.Structure):
                 ("growth_policy", _I), ("num_leaves", _I), ("n_threads", _I),
                 ("dart", _I), ("dart_rate", _D), ("oblivious", _I),
                 ("monotone_constraints", IP), ("categorical_encoding", _I),
-                ("cat_prior_weight", _D)]
+                ("cat_prior_weight", _D), ("goss", _I),
+                ("goss_top_rate", _D), ("goss_other_rate", _D),
+                ("efb", _I), ("efb_max_conflict_rate", _D)]
 
 def _enum_value(value, mapping, name):
     """Accept a string key or its int code; reject anything else."""
@@ -556,13 +565,23 @@ class _HistGbmBase(_HandleModel):
                  growth_policy="level", num_leaves=31, n_threads=0,
                  dart=False, dart_rate=0.1, oblivious=False,
                  monotone_constraints=None, categorical_encoding="native",
-                 cat_prior_weight=1.0):
+                 cat_prior_weight=1.0, goss=False, goss_top_rate=0.2,
+                 goss_other_rate=0.1, efb=False,
+                 efb_max_conflict_rate=0.0):
         """categorical: iterable of feature indices treated as integer codes.
         growth_policy: 'level' (0) or 'leaf' (1, leaf-wise, num_leaves cap).
         categorical_encoding: 'native' (0, one-vs-rest splits) or
         'ordered' (1, ordered target encoding; regressor/binary only).
         monotone_constraints: per-feature -1/0/+1 list, length == d,
-        validated at fit time. n_threads=0 -> all cores (OpenMP builds)."""
+        validated at fit time. n_threads=0 -> all cores (OpenMP builds).
+        goss: LightGBM gradient-based one-side sampling; mutually
+        exclusive with subsample<1 (raises ValueError here; the C API
+        ignores subsample when goss is on). efb: exclusive feature
+        bundling of sparse mutually-exclusive features; see
+        n_bundled_features_ after fit. EFB/ordered-encoding models
+        cannot be exported to ONNX (preprocessing not in graph)."""
+        if goss and subsample < 1.0:
+            raise ValueError("goss and subsample<1 are mutually exclusive")
         self.n_estimators, self.learning_rate = n_estimators, learning_rate
         self.max_depth, self.min_samples_leaf = max_depth, min_samples_leaf
         self.subsample, self.max_bins = subsample, max_bins
@@ -584,6 +603,9 @@ class _HistGbmBase(_HandleModel):
             categorical_encoding, {"native": 0, "ordered": 1},
             "categorical_encoding")
         self.cat_prior_weight = cat_prior_weight
+        self.goss, self.goss_top_rate = goss, goss_top_rate
+        self.goss_other_rate = goss_other_rate
+        self.efb, self.efb_max_conflict_rate = efb, efb_max_conflict_rate
     def _make_cfg(self, d):
         cat = None
         if self.categorical is not None:
@@ -612,7 +634,10 @@ class _HistGbmBase(_HandleModel):
             self._growth_policy, self.num_leaves, self.n_threads,
             1 if self.dart else 0, self.dart_rate,
             1 if self.oblivious else 0, mono,
-            self._categorical_encoding, self.cat_prior_weight)
+            self._categorical_encoding, self.cat_prior_weight,
+            1 if self.goss else 0, self.goss_top_rate,
+            self.goss_other_rate, 1 if self.efb else 0,
+            self.efb_max_conflict_rate)
     def _finish(self, d):
         self.best_iteration_ = _lib.ml_hist_gbm_best_iteration(self._h)
         self.n_trees_ = _lib.ml_hist_gbm_n_trees(self._h)
@@ -622,7 +647,17 @@ class _HistGbmBase(_HandleModel):
              for t in range(self.n_trees_)], dtype=int)
         self.feature_importances_ = np.empty(d)
         _lib.ml_hist_gbm_feature_importance(self._h, _dp(self.feature_importances_))
+        self.n_bundled_features_ = int(
+            _lib.ml_hist_gbm_n_bundled_features(self._h))
         return self
+    def export_onnx(self, path):
+        """Export to ONNX (ai.onnx.ml TreeEnsemble). Raises ValueError
+        for EFB / ordered-encoding models (preprocessing not in graph)."""
+        rc = _lib.ml_hist_gbm_export_onnx(self._h, str(path).encode())
+        if rc != 0:
+            raise ValueError("ONNX export failed (EFB/ordered-encoding "
+                             "models are not exportable)")
+        return path
     def tree_leaves(self, t=None):
         """Leaf count of tree t, or an array over all trees if t is None."""
         if t is not None:
@@ -675,6 +710,45 @@ class HistGradientBoostingRegressor(_HistGbmBase):
         _lib.ml_hist_gbm_predict(self._h, _dp(X), X.shape[0], _dp(out)); return out
     def score(self, X, y): return r2_score(y, self.predict(X))
 
+class ExclusiveFeatureBundling(_HandleModel):
+    """LightGBM EFB transformer: bundle sparse mutually-exclusive
+    features (0 = absent) into shared offset-encoded features."""
+    _free = "ml_efb_free"
+    def __init__(self, max_conflict_rate=0.0):
+        self.max_conflict_rate = max_conflict_rate
+    def fit(self, X):
+        X = _X(X)
+        self._h = _lib.ml_efb_fit(_dp(X), X.shape[0], X.shape[1],
+                                  self.max_conflict_rate)
+        if not self._h: raise ValueError("EFB fit failed")
+        self.n_bundles_ = int(_lib.ml_efb_n_bundles(self._h))
+        self.bundle_of_ = np.array(
+            [_lib.ml_efb_bundle_of(self._h, j) for j in range(X.shape[1])])
+        return self
+    def transform(self, X):
+        X = _X(X); out = np.empty((X.shape[0], self.n_bundles_))
+        _lib.ml_efb_transform(self._h, _dp(X), X.shape[0], _dp(out))
+        return out
+    def fit_transform(self, X):
+        return self.fit(X).transform(X)
+
+def goss_sample(grad, top_rate=0.2, other_rate=0.1, seed=None):
+    """GOSS row selection: returns (indices, weights). Largest
+    |grad| rows kept with weight 1, sampled rest amplified by
+    (1-top_rate)/other_rate."""
+    grad = np.ascontiguousarray(grad, dtype=np.float64)
+    idx = np.empty(len(grad), np.int32); w = np.empty(len(grad))
+    if seed is None:
+        cnt = _lib.ml_goss_sample(_dp(grad), len(grad), top_rate,
+                                  other_rate, None, _ip(idx), _dp(w))
+    else:
+        rng = _rng(seed)
+        cnt = _lib.ml_goss_sample(_dp(grad), len(grad), top_rate,
+                                  other_rate, ctypes.byref(rng),
+                                  _ip(idx), _dp(w))
+    if cnt < 0: raise ValueError("goss_sample failed")
+    return idx[:cnt], w[:cnt]
+
 def ordered_target_encode(codes, y, prior_weight=1.0, seed=None):
     """CatBoost-style ordered target encoding of one categorical column.
 
@@ -719,10 +793,20 @@ _lib.ml_qda_fit.argtypes = [DP, IP, _I, _I, _I, _D]
 _lib.ml_dbscan.argtypes = [DP, _I, _I, _D, _I, IP]
 for _f in ("ml_hist_gbm_best_iteration", "ml_hist_gbm_n_trees",
            "ml_hist_gbm_tree_leaves", "ml_hist_gbm_n_splits",
-           "ml_hist_gbm_max_threads", "ml_ordered_target_encode"):
+           "ml_hist_gbm_max_threads", "ml_ordered_target_encode",
+           "ml_hist_gbm_n_bundled_features", "ml_hist_gbm_export_onnx",
+           "ml_mlp_export_onnx", "ml_goss_sample", "ml_efb_n_bundles",
+           "ml_efb_bundle_of"):
     getattr(_lib, _f).restype = _I
 _lib.ml_hist_gbm_n_trees.argtypes = [VP]
 _lib.ml_hist_gbm_tree_leaves.argtypes = [VP, _I]
 _lib.ml_hist_gbm_n_splits.argtypes = [VP]
 _lib.ml_hist_gbm_max_threads.argtypes = []
 _lib.ml_ordered_target_encode.argtypes = [IP, DP, _I, _D, VP, DP]
+_lib.ml_efb_fit.restype = VP
+_lib.ml_efb_fit.argtypes = [DP, _I, _I, _D]
+_lib.ml_efb_transform.argtypes = [VP, DP, _I, DP]
+_lib.ml_goss_sample.argtypes = [DP, _I, _D, _D, VP, IP, DP]
+_lib.ml_hist_gbm_export_onnx.argtypes = [VP, ctypes.c_char_p]
+_lib.ml_mlp_export_onnx.argtypes = [VP, ctypes.c_char_p]
+_lib.ml_hist_gbm_n_bundled_features.argtypes = [VP]

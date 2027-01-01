@@ -34,9 +34,11 @@ is called done. No parity claims with scikit-learn / PyTorch / Stan.
   DBSCAN/isolation forest/t-SNE), CART/random forest/histogram GBM
   (XGBoost/LightGBM/CatBoost-style: regularisation, leaf-wise +
   oblivious growth, DART, monotone, ordered target encoding,
-  histogram subtraction, OpenMP), preprocessing/pipeline,
+  GOSS, EFB, histogram subtraction, OpenMP), preprocessing/pipeline,
   Bayesian optimization,
-  model serialization, scikit-learn-style Python binding.
+  model serialization, ONNX export (GBM TreeEnsemble + MLP;
+  distributed training deliberately not planned at single-machine
+  scale), scikit-learn-style Python binding.
 
 ## Planned (candidates, by need)
 

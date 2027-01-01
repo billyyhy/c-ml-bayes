@@ -183,6 +183,76 @@ Histogram 引擎（src/trees2.c）擴充，舊 API 兼容（新 config 欄位加
   oblivious complete tree、monotone exactly、DART、
   正則化防 overfit（test MSE 1.2797 -> 1.1749）
 
+## Phase G（2027-01-01 完成）：GOSS / EFB / ONNX export
+
+### GOSS（LightGBM Gradient-based One-Side Sampling）
+- `cfg.goss=1`：每棵樹保留 `goss_top_rate`（預設 0.2）最大
+  |gradient| 嘅 row，其餘 row 隨機抽 `goss_other_rate`（預設 0.1），
+  抽中嘅 gradient/hessian 放大 `(1-top_rate)/other_rate` 倍令 split
+  統計近似無偏。Classifier 逐 class 用自己 gradient 揀 row
+- 同 `subsample<1` 互斥：C API 下 goss 開咗就忽略 subsample；
+  Python binding 直接 raise ValueError
+- Standalone `ml_goss_sample()` API（idx + weights）；selection 用
+  quickselect O(n)，唔係 full sort——第一版 full sort 每棵樹排序
+  成本食晒收益（100k rows 反而慢過全數據 5.27s vs 3.62s），改
+  quickselect 後 2.51s vs 全數據 3.48s（單線程、100 trees、depth6、
+  100k x 20），train R2 0.9232 vs 0.9272。用 30% rows 快約 28%；
+  上限受每 round 全 n 嘅 gradient/F update 成本限制，唔係線性加速
+- 測試：top rows 精確係最大 |grad|、權重精確 1 同 8（0.2/0.1）、
+  seed 可重現、8k rows R2 0.9839 vs 全數據 0.9754（細樣本 GOSS
+  嘅噪聲甚至有正則化效果，唔好過度解讀）
+
+### EFB（LightGBM Exclusive Feature Bundling）
+- `cfg.efb=1`：稀疏 numeric feature（nonzero 比例 <= 1/2，0 =
+  absent）greedy bundling（nonzero count 大先揀），衝突率
+  （candidate 同 bundle member 同時 nonzero 嘅 row 比例）
+  <= `efb_max_conflict_rate`（預設 0）先入 bundle；每個 feature
+  編碼入自己嘅 disjoint unit interval（offset + scaled value，
+  feature 內 monotone，clip 到 fit 時 nonzero range），全 absent
+  bundle = 0，NaN 喺無 member nonzero 時傳播，衝突時最低 index
+  member 勝出（LightGBM 式資訊損失，衝突率有界）
+- Categorical 同 monotone-constrained feature 永不 bundle；
+  dense feature passthrough。Predict 透明做同一 transform；
+  `ml_hist_gbm_n_bundled_features()` 報告縮減後數目；
+  feature importance 仍然回 d 個（bundle gain 平均分俾 member，
+  係 attribution convention 唔係量測）
+- Standalone transformer `ml_efb_fit/transform`（Python：
+  `ExclusiveFeatureBundling`）
+- 測試：3 組 one-hot（10+8+6）+ 2 dense，26 -> 5 features，
+  編碼可還原 category、interval disjoint；衝突 5% 喺 tol=0
+  唔 bundle、tol=0.10 bundle；GBM R2 0.9640 vs plain 0.9679
+
+### ONNX export（手寫 protobuf，零依賴）
+- GBM：`ml_hist_gbm_export_onnx()` 輸出 ai.onnx.ml
+  TreeEnsembleRegressor / TreeEnsembleClassifier（opset 3、
+  ir_version 8），float32 input；numeric `<=` split、categorical
+  `==` split（BRANCH_EQ）、learned missing direction
+  （nodes_missing_value_tracks_true）、missing-only split
+  （threshold=-inf + missing tracks true）全部有表示；
+  base_values = init/init_logits，leaf weight =
+  lr x tree_weight x leaf，classifier post_transform=SOFTMAX
+- MLP：`ml_mlp_export_onnx()` 輸出標準 ai.onnx ops
+  Gemm/Tanh[/Softmax]（opset 13），float32
+- 唔支援（return -1）：EFB / ordered target encoding 模型，
+  因為 preprocessing 唔喺 graph 入面——要 export 就唔好開呢兩個，
+  或者喺 ONNX 外面做 transform。其他模型（SVM/GP/forest 等）
+  未有 export
+- 驗證：環境無 onnxruntime/onnx，所以測試用自寫 protobuf parser
+  讀回檔案、模擬 TreeEnsemble/Gemm+Tanh+Softmax 語義，同 C model
+  predict 對照（max diff <1e-4，float32 精度內；含 NaN +
+  categorical 嘅 regressor、三分類 classifier、MLP）。
+  **未經 onnxruntime 實測**——結構同語義自洽，runtime 相容性
+  要喺有 onnxruntime 嘅環境再確認
+- Python：`HistGradientBoosting*.export_onnx(path)`、
+  `MLPClassifier/Regressor.export_onnx(path)`、`goss_sample()`
+
+### 分散式訓練：唔做（決定記錄）
+單機規模（萬至十萬行級研究數據）唔需要；分散式 histogram
+all-reduce + 容錯嘅工程量同收益唔成比例，仲會引入結果唔可重現
+嘅風險。真係去到百萬行以上，用 LightGBM/XGBoost 分散式版，
+唔好喺呢度重造。
+
+
 ### 同 XGBoost/LightGBM/CatBoost 差距（老實表）
 | 功能 | 呢度 | 三巨頭 |
 |---|---|---|
@@ -195,12 +265,12 @@ Histogram 引擎（src/trees2.c）擴充，舊 API 兼容（新 config 欄位加
 | Histogram subtraction | 有 | 有 |
 | 多線程 | OpenMP，結果 thread-count 無關 | 有，更成熟調度 |
 | GPU 訓練 | **無** | 有 |
-| 分散式訓練 | **無** | 有 |
-| ONNX / 模型格式互通 | **無**（自家序列化只存 NN params） | 有 |
+| 分散式訓練 | **唔做**（單機規模唔需要，見 Phase G） | 有 |
+| ONNX export | GBM TreeEnsemble + MLP（EFB/ordered encoding 模型唔得；未經 onnxruntime 實測） | 有，完整 |
 | Interaction constraints | **無** | XGBoost |
 | Quantile/Huber/custom objective | **無**（squared + softmax log-loss） | 有 |
 | Sample weight | **無**（histogram 引擎） | 有 |
-| GOSS / EFB（LightGBM） | **無** | LightGBM |
+| GOSS / EFB（LightGBM） | 有（quickselect GOSS、greedy EFB） | LightGBM |
 | Ordered boosting（CatBoost 全版） | **無**（只有 ordered encoding） | CatBoost |
 | 百萬行速度 | 慢過（單機、double、無 cache 極致優化） | 快好多 |
 

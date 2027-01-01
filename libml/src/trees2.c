@@ -13,7 +13,7 @@
  * - Row subsample, colsample_bytree/bylevel, DART tree dropout,
  *   ordered target encoding for categorical features.
  */
-#include "libml.h"
+#include "model_internal.h"
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
@@ -22,7 +22,7 @@
 #endif
 
 #define MAX_BINS_CAP 256
-#define MAX_CAT_CODES 128
+#define MAX_CAT_CODES ML_MAX_CAT_CODES
 #define MIN_GAIN 1e-12
 #define MISSING_BIN 0xFFFF
 #define MAX_DEPTH_CAP 32
@@ -47,41 +47,10 @@ static int resolve_threads(int want) {
 }
 
 /* ---------------- tree storage ---------------- */
-typedef struct {
-    int is_leaf;
-    double value;          /* leaf output (before learning rate/weight) */
-    int feature;
-    int left, right;       /* node indices */
-    int missing_only;      /* split: NaN -> left, everything else -> right */
-    int missing_go_left;   /* learned NaN direction (non-missing_only) */
-    int is_categorical;
-    int cat_code;          /* categorical: code==cat_code -> left */
-    double threshold;      /* numeric: x <= threshold -> left */
-    double gain;
-} Node;
-
-typedef struct { Node *nodes; int n_nodes, cap; } Tree;
-
-struct MlHistGbm {
-    int is_classifier;
-    int d, classes;        /* classes==1 for regressor */
-    double lr;
-    double init;           /* regressor initial prediction */
-    double *init_logits;   /* classifier: classes entries */
-    Tree *trees;           /* rounds * trees_per_round */
-    double *tree_weights;  /* per-tree weight (DART rescaling; else 1) */
-    int n_trees, cap_trees;
-    int trees_per_round;   /* 1 regressor, classes classifier */
-    int best_iteration;    /* rounds used by predict */
-    int *categorical;      /* d, original flags */
-    int *n_bins;           /* d */
-    /* ordered target encoding predict map (cat_encoding=1) */
-    int cat_encoding;
-    int *cat_codes;        /* d x MAX_CAT_CODES */
-    int *cat_n_codes;      /* d */
-    double *cat_enc;       /* d x MAX_CAT_CODES */
-    double *cat_prior;     /* d */
-};
+/* Node/Tree/MlHistGbm layout lives in model_internal.h (shared with
+ * efb.c / onnx.c). */
+typedef MlGbmNode Node;
+typedef MlGbmTree Tree;
 
 MlHistGbmConfig ml_hist_gbm_default_config(void) {
     MlHistGbmConfig c;
@@ -110,6 +79,11 @@ MlHistGbmConfig ml_hist_gbm_default_config(void) {
     c.monotone_constraints = NULL;
     c.categorical_encoding = ML_GBM_CAT_NATIVE;
     c.cat_prior_weight = 1.0;
+    c.goss = 0;
+    c.goss_top_rate = 0.2;
+    c.goss_other_rate = 0.1;
+    c.efb = 0;
+    c.efb_max_conflict_rate = 0.0;
     return c;
 }
 
@@ -126,6 +100,8 @@ typedef struct {
     const int *monotone_constraints;
     int categorical_encoding;
     double cat_prior_weight;
+    int goss; double goss_top_rate, goss_other_rate;
+    int efb; double efb_max_conflict_rate;
 } Cfg;
 
 static Cfg sanitize(const MlHistGbmConfig *in) {
@@ -169,6 +145,15 @@ static Cfg sanitize(const MlHistGbmConfig *in) {
                                  ? ML_GBM_CAT_ORDERED_TARGET
                                  : ML_GBM_CAT_NATIVE;
     c.cat_prior_weight = d.cat_prior_weight > 0 ? d.cat_prior_weight : 1.0;
+    c.goss = d.goss ? 1 : 0;
+    c.goss_top_rate = (d.goss_top_rate > 0 && d.goss_top_rate < 1.0)
+                          ? d.goss_top_rate : 0.2;
+    c.goss_other_rate = (d.goss_other_rate > 0 && d.goss_other_rate < 1.0)
+                            ? d.goss_other_rate : 0.1;
+    if (c.goss) c.subsample = 1.0; /* GOSS replaces row subsampling */
+    c.efb = d.efb ? 1 : 0;
+    c.efb_max_conflict_rate = d.efb_max_conflict_rate > 0
+                                  ? d.efb_max_conflict_rate : 0.0;
     return c;
 }
 
@@ -182,6 +167,92 @@ static void shuffle_int(int *a, int n, MlRng *rng) {
         int j = ml_rng_int(rng, i + 1);
         int tmp = a[i]; a[i] = a[j]; a[j] = tmp;
     }
+}
+
+/* ---------------- GOSS row selection ---------------- */
+typedef struct { double a; int i; } GradIdx;
+static int cmp_gradidx_desc(const void *pa, const void *pb) {
+    const GradIdx *x = pa, *y = pb;
+    if (x->a != y->a) return x->a < y->a ? 1 : -1;
+    return x->i - y->i;
+}
+
+int ml_goss_sample(const double *grad, int n, double top_rate,
+                   double other_rate, MlRng *rng,
+                   int *idx_out, double *weight_out) {
+    if (!grad || !idx_out || !weight_out || n <= 0) return -1;
+    if (!(top_rate > 0 && top_rate < 1.0)) top_rate = 0.2;
+    if (!(other_rate > 0 && other_rate < 1.0)) other_rate = 0.1;
+    MlRng local_rng;
+    if (!rng) { ml_rng_seed(&local_rng, 13579); rng = &local_rng; }
+    if (top_rate + other_rate >= 1.0) {
+        for (int i = 0; i < n; i++) { idx_out[i] = i; weight_out[i] = 1.0; }
+        return n;
+    }
+    GradIdx *order = malloc((size_t)n * sizeof(GradIdx));
+    if (!order) return -1;
+    for (int i = 0; i < n; i++) {
+        double a = fabs(grad[i]);
+        order[i].a = isnan(a) ? 0.0 : a;
+        order[i].i = i;
+    }
+    int top_n = (int)ceil(top_rate * n);
+    /* quickselect: partition so the first top_n are the largest
+     * |grad| (unordered). A full sort per tree costs more than the
+     * histogram work GOSS saves (measured: slower than full-data
+     * training at 100k rows); selection is O(n) expected. */
+    if (top_n > 0 && top_n < n) {
+        int lo = 0, hi = n - 1, kth = top_n - 1;
+        while (lo < hi) {
+            int mid = lo + (hi - lo) / 2;
+            /* median-of-three pivot into order[hi] */
+            if (cmp_gradidx_desc(&order[mid], &order[lo]) < 0) {
+                GradIdx t = order[lo]; order[lo] = order[mid]; order[mid] = t;
+            }
+            if (cmp_gradidx_desc(&order[hi], &order[lo]) < 0) {
+                GradIdx t = order[lo]; order[lo] = order[hi]; order[hi] = t;
+            }
+            if (cmp_gradidx_desc(&order[hi], &order[mid]) < 0) {
+                GradIdx t = order[mid]; order[mid] = order[hi]; order[hi] = t;
+            }
+            GradIdx pivot = order[mid];
+            order[mid] = order[hi]; order[hi] = pivot;
+            int store = lo;
+            for (int i = lo; i < hi; i++) {
+                if (cmp_gradidx_desc(&order[i], &pivot) < 0) {
+                    GradIdx t = order[store]; order[store] = order[i];
+                    order[i] = t; store++;
+                }
+            }
+            order[hi] = order[store]; order[store] = pivot;
+            if (store == kth) break;
+            if (store < kth) lo = store + 1;
+            else hi = store - 1;
+        }
+    }
+    int other_n = (int)ceil(other_rate * n);
+    if (top_n > n) top_n = n;
+    if (other_n > n - top_n) other_n = n - top_n;
+    int cnt = 0;
+    for (int t = 0; t < top_n; t++) {
+        idx_out[cnt] = order[t].i; weight_out[cnt] = 1.0; cnt++;
+    }
+    /* sample other_n of the remaining rows: partial Fisher-Yates on
+     * the tail of the sorted order */
+    int rest = n - top_n;
+    for (int t = 0; t < other_n; t++) {
+        int j = top_n + t + ml_rng_int(rng, rest - t);
+        GradIdx tmp = order[top_n + t];
+        order[top_n + t] = order[j]; order[j] = tmp;
+    }
+    double amplify = (1.0 - top_rate) / other_rate;
+    for (int t = 0; t < other_n; t++) {
+        idx_out[cnt] = order[top_n + t].i;
+        weight_out[cnt] = amplify;
+        cnt++;
+    }
+    free(order);
+    return cnt;
 }
 
 int ml_ordered_target_encode(const int *codes, const double *y, int n,
@@ -1019,11 +1090,15 @@ void ml_hist_gbm_free(MlHistGbm *m) {
     free(m->categorical); free(m->n_bins);
     free(m->cat_codes); free(m->cat_n_codes);
     free(m->cat_enc); free(m->cat_prior);
+    ml_efb_free(m->efb);
     free(m);
 }
 
 int ml_hist_gbm_best_iteration(const MlHistGbm *m) {
     return m ? m->best_iteration : 0;
+}
+int ml_hist_gbm_n_bundled_features(const MlHistGbm *m) {
+    return m ? m->d : 0;
 }
 int ml_hist_gbm_n_classes(const MlHistGbm *m) {
     return m ? m->classes : 0;
@@ -1049,28 +1124,41 @@ int ml_hist_gbm_n_splits(const MlHistGbm *m) {
 
 void ml_hist_gbm_feature_importance(const MlHistGbm *m, double *out) {
     if (!m || !out) return;
-    for (int j = 0; j < m->d; j++) out[j] = 0;
+    /* out has d_orig entries; with EFB a bundle's gain is split
+     * equally among its members (attribution convention). */
+    for (int j = 0; j < m->d_orig; j++) out[j] = 0;
+    double *bundled = calloc((size_t)m->d, sizeof(double));
+    if (!bundled) return;
     double total = 0;
     for (int t = 0; t < m->n_trees; t++) {
         double w = m->tree_weights ? m->tree_weights[t] : 1.0;
         for (int i = 0; i < m->trees[t].n_nodes; i++) {
             const Node *nd = &m->trees[t].nodes[i];
             if (!nd->is_leaf && nd->feature >= 0) {
-                out[nd->feature] += w * nd->gain;
+                bundled[nd->feature] += w * nd->gain;
                 total += w * nd->gain;
             }
         }
     }
-    if (total > 0)
-        for (int j = 0; j < m->d; j++) out[j] /= total;
+    if (total > 0) {
+        if (!m->efb) {
+            for (int j = 0; j < m->d; j++) out[j] = bundled[j] / total;
+        } else {
+            for (int j = 0; j < m->d_orig; j++) {
+                int b = m->efb->bundle_of[j];
+                out[j] = bundled[b] / total / m->efb->bundle_size[b];
+            }
+        }
+    }
+    free(bundled);
 }
 
 /* Replace categorical codes with ordered-encoding predict values.
- * row_out must hold d doubles; x is not modified. */
+ * row_out must hold d_orig doubles; x is not modified. */
 static void encode_row(const MlHistGbm *m, const double *x, double *row_out) {
-    memcpy(row_out, x, (size_t)m->d * sizeof(double));
+    memcpy(row_out, x, (size_t)m->d_orig * sizeof(double));
     if (!m->cat_encoding) return;
-    for (int j = 0; j < m->d; j++) {
+    for (int j = 0; j < m->d_orig; j++) {
         if (!m->categorical[j] || isnan(x[j])) continue;
         int code = (int)lround(x[j]);
         double v = m->cat_prior[j];
@@ -1090,10 +1178,13 @@ static void raw_scores(const MlHistGbm *m, const double *X, int n,
     int par = n > 4096;
 #pragma omp parallel if(par)
     {
+        double *enc = malloc((size_t)m->d_orig * sizeof(double));
         double *row = malloc((size_t)m->d * sizeof(double));
 #pragma omp for schedule(static)
         for (int i = 0; i < n; i++) {
-            encode_row(m, &X[(size_t)i * m->d], row);
+            encode_row(m, &X[(size_t)i * m->d_orig], enc);
+            if (m->efb) ml_efb_transform(m->efb, enc, 1, row);
+            else memcpy(row, enc, (size_t)m->d * sizeof(double));
             for (int k = 0; k < K; k++)
                 out[(size_t)i * K + k] =
                     m->is_classifier ? m->init_logits[k] : m->init;
@@ -1103,7 +1194,7 @@ static void raw_scores(const MlHistGbm *m, const double *X, int n,
                     m->lr * w * tree_predict_row(&m->trees[t], row);
             }
         }
-        free(row);
+        free(enc); free(row);
     }
 }
 
@@ -1198,6 +1289,9 @@ static MlHistGbm *fit_core(const double *X, const double *y_reg,
 
     MlHistGbm *m = calloc(1, sizeof(MlHistGbm));
     double *Xw = NULL, *Xvw = NULL;   /* working (encoded) copies */
+    double *Xb = NULL, *Xvb = NULL;   /* EFB-bundled copies */
+    int *cat_b = NULL, *mono_b = NULL; /* bundled cat/mono flags */
+    double *goss_w = NULL;
     int *cat_bin = NULL;              /* categorical flags for binning */
     Binning binning; memset(&binning, 0, sizeof binning);
     unsigned short *bins = NULL;
@@ -1206,7 +1300,7 @@ static MlHistGbm *fit_core(const double *X, const double *y_reg,
     int *feat_tree = NULL, *feat_level = NULL, *scratch = NULL;
     if (!m) return NULL;
     m->is_classifier = is_clf;
-    m->d = d; m->classes = K; m->lr = cfg.learning_rate;
+    m->d = d; m->d_orig = d; m->classes = K; m->lr = cfg.learning_rate;
     m->trees_per_round = K;
     m->categorical = calloc((size_t)d, sizeof(int));
     if (!m->categorical) goto oom;
@@ -1332,9 +1426,46 @@ static MlHistGbm *fit_core(const double *X, const double *y_reg,
         }
     }
 
+    if (cfg.efb) {
+        int *exclude = malloc((size_t)d * sizeof(int));
+        if (!exclude) goto oom;
+        for (int j = 0; j < d; j++)
+            exclude[j] = m->categorical[j] ||
+                         (cfg.monotone_constraints &&
+                          cfg.monotone_constraints[j] != 0);
+        m->efb = ml_efb_fit_excl(Xtrain, n, d,
+                                 cfg.efb_max_conflict_rate, exclude);
+        free(exclude);
+        if (!m->efb) goto oom;
+        int nb = m->efb->n_bundles;
+        Xb = malloc((size_t)n * nb * sizeof(double));
+        cat_b = calloc((size_t)nb, sizeof(int));
+        mono_b = calloc((size_t)nb, sizeof(int));
+        if (!Xb || !cat_b || !mono_b) goto oom;
+        ml_efb_transform(m->efb, Xtrain, n, Xb);
+        for (int j = 0; j < d; j++) {
+            if (!m->efb->passthrough[j]) continue;
+            int b = m->efb->bundle_of[j];
+            cat_b[b] = cat_bin ? cat_bin[j] : m->categorical[j];
+            mono_b[b] = cfg.monotone_constraints
+                            ? cfg.monotone_constraints[j] : 0;
+        }
+        if (has_val) {
+            Xvb = malloc((size_t)n_val * nb * sizeof(double));
+            if (!Xvb) goto oom;
+            ml_efb_transform(m->efb, Xval, n_val, Xvb);
+            Xval = Xvb;
+        }
+        Xtrain = Xb;
+        cfg.categorical = cat_b;
+        cfg.monotone_constraints = mono_b;
+        d = nb;
+        m->d = nb;
+    }
+
     {
         Cfg cfg_bin = cfg;
-        if (cat_bin) cfg_bin.categorical = cat_bin;
+        if (cat_bin && !cfg.efb) cfg_bin.categorical = cat_bin;
         if (binning_build(&binning, Xtrain, n, d, &cfg_bin) != 0) goto oom;
     }
     m->n_bins = binning.n_bins; /* shared during fit; ownership
@@ -1351,8 +1482,9 @@ static MlHistGbm *fit_core(const double *X, const double *y_reg,
     scratch = malloc((size_t)d * sizeof(int));
     if (cfg.colsample_bylevel < 1.0)
         feat_level = malloc((size_t)cfg.max_depth * d * sizeof(int));
+    if (cfg.goss) goss_w = malloc((size_t)n * sizeof(double));
     if (!bins || !F || (has_val && !Fv) || !g || !h || !order || !idx ||
-        !feat_tree || !scratch ||
+        !feat_tree || !scratch || (cfg.goss && !goss_w) ||
         (cfg.colsample_bylevel < 1.0 && !feat_level))
         goto oom;
 
@@ -1511,9 +1643,22 @@ static MlHistGbm *fit_core(const double *X, const double *y_reg,
                     }
                 }
             }
-            memcpy(idx, order, (size_t)sub_n * sizeof(int));
+            int fit_n = sub_n;
+            if (cfg.goss) {
+                fit_n = ml_goss_sample(g, n, cfg.goss_top_rate,
+                                       cfg.goss_other_rate, rng,
+                                       idx, goss_w);
+                if (fit_n <= 0) { round_oom = 1; break; }
+                for (int t = 0; t < fit_n; t++) {
+                    int i = idx[t];
+                    g[i] *= goss_w[t];
+                    h[i] *= goss_w[t];
+                }
+            } else {
+                memcpy(idx, order, (size_t)sub_n * sizeof(int));
+            }
             Tree *tree = &m->trees[m->n_trees];
-            if (fit_tree(tree, bins, g, h, idx, sub_n, &binning, &cfg, d,
+            if (fit_tree(tree, bins, g, h, idx, fit_n, &binning, &cfg, d,
                          feat_tree, feat_level) != 0) {
                 round_oom = 1;
                 break;
@@ -1608,6 +1753,7 @@ static MlHistGbm *fit_core(const double *X, const double *y_reg,
     free(bins); free(F); free(Fv); free(g); free(h); free(order); free(idx);
     free(feat_tree); free(feat_level); free(scratch);
     free(Xw); free(Xvw); free(cat_bin);
+    free(Xb); free(Xvb); free(cat_b); free(mono_b); free(goss_w);
     if (m->n_bins == binning.n_bins) binning.n_bins = NULL;
     binning_free(&binning);
     return m;
@@ -1616,6 +1762,7 @@ oom:
     free(bins); free(F); free(Fv); free(g); free(h); free(order); free(idx);
     free(feat_tree); free(feat_level); free(scratch);
     free(Xw); free(Xvw); free(cat_bin);
+    free(Xb); free(Xvb); free(cat_b); free(mono_b); free(goss_w);
     if (m->n_bins && m->n_bins == binning.n_bins) binning.n_bins = NULL;
     binning_free(&binning);
     ml_hist_gbm_free(m);

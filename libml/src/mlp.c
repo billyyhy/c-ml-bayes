@@ -1,13 +1,7 @@
-#include "libml.h"
+#include "model_internal.h"
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
-
-struct MlMlp {
-    MlLinear *layers; int n_layers;
-    int d, out_dim, is_classifier;
-    double final_loss;
-};
 
 static MlMlp *mlp_build(int d, int out_dim, int is_classifier,
                         const MlMlpConfig *cfg, MlRng *rng){

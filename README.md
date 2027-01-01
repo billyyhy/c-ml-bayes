@@ -70,7 +70,7 @@ buffers to C). See [docs/01-why-c.md](docs/01-why-c.md).
 | Library | What it does | Python binding |
 |---|---|---|
 | [`libbayes/`](libbayes/) | **Bayesian inference (flagship).** Reverse-mode autodiff; NUTS/HMC, adaptive MH, slice, Gibbs; ADVI, Laplace, simplified Pathfinder; GLM / robust-t / state-space / GP / mixture model library; PSIS-LOO, WAIC, PPC, E-BFMI; generic SBC harness; constraint transforms, MVN/LKJ, R-hat/ESS | Yes (ctypes) |
-| [`libml/`](libml/) | Tensor autodiff; NN / conv / attention / RNN / LSTM / GRU / transformer layers; classical ML (SVM, GP, GMM, naive Bayes, LDA/QDA, DBSCAN, isolation forest, t-SNE, k-means, PCA); CART / random forest / histogram GBM (XGBoost/LightGBM/CatBoost-style: L1/L2/gamma, leaf-wise + oblivious growth, DART, monotone constraints, ordered target encoding, native NaN, OpenMP); preprocessing, pipelines, hyperparameter search incl. Bayesian optimization; model serialization | Yes (ctypes, scikit-learn-style) |
+| [`libml/`](libml/) | Tensor autodiff; NN / conv / attention / RNN / LSTM / GRU / transformer layers; classical ML (SVM, GP, GMM, naive Bayes, LDA/QDA, DBSCAN, isolation forest, t-SNE, k-means, PCA); CART / random forest / histogram GBM (XGBoost/LightGBM/CatBoost-style: L1/L2/gamma, leaf-wise + oblivious growth, DART, monotone constraints, ordered target encoding, GOSS, EFB, native NaN, OpenMP); preprocessing, pipelines, hyperparameter search incl. Bayesian optimization; model serialization; ONNX export (GBM TreeEnsemble + MLP) | Yes (ctypes, scikit-learn-style) |
 | [`librl/`](librl/) | Reinforcement learning: bandits (UCB, Thompson), MDP dynamic programming, tabular TD (Q-learning, SARSA, TD(λ)), DQN / A2C / PPO, DDPG / TD3 / SAC; gridworld, cliff walking, CartPole, Pendulum, and an LQR environment with analytic ground truth | Not yet |
 | [`libquant/`](libquant/) | Black-Scholes + Greeks + implied vol; performance metrics (Sharpe, Sortino, drawdown, Calmar); no-lookahead backtest engine (next-bar execution, costs/slippage); mean-variance + risk parity | Not yet |
 | [`libts/`](libts/) | Univariate time series: ACF/PACF, AR/ARMA, GARCH(1,1), Kalman filter/smoother (local level/trend), ADF unit-root test, forecasts with prediction intervals | Not yet |
@@ -393,9 +393,11 @@ a single isotropic lengthscale (no ARD); SVM/GP/t-SNE/DBSCAN are
 exact O(n²). UMAP is deliberately skipped (large engineering cost,
 weak verification baseline; t-SNE covers small-data visualisation).
 The histogram GBM still loses to XGBoost/LightGBM/CatBoost on
-million-row data and lacks GPU/distributed training, ONNX export,
-interaction constraints, custom objectives, and sample weights
-(full gap table in libml/README.md). Known failure kept in the tests:
+million-row data and lacks GPU training, interaction constraints,
+custom objectives, and sample weights; distributed training is a
+deliberate non-goal at single-machine scale, and ONNX export covers
+the GBM (TreeEnsemble) and MLP only, not EFB/ordered-encoding
+models (full gap table in libml/README.md). Known failure kept in the tests:
 greedy CART splits fail on XOR quadrants at depth 4 (0.725) and
 only learn it at depth 6.
 

@@ -510,6 +510,26 @@ int ml_tsne(const double *X, int n, int d, double perplexity, int iters,
  *   round, so predict uses best_iteration rounds. Without early
  *   stopping, best_iteration == rounds actually trained.
  *
+ * - GOSS (cfg.goss=1, LightGBM gradient-based one-side sampling):
+ *   per tree, the top_rate fraction of rows with the largest
+ *   |gradient| are always kept; other_rate of the remaining rows are
+ *   sampled uniformly and their gradient/hessian are amplified by
+ *   (1-top_rate)/other_rate so split statistics stay approximately
+ *   unbiased. Mutually exclusive with row subsample: goss=1 ignores
+ *   cfg.subsample. min_samples_leaf counts sampled rows, not weights.
+ *   Selection is per tree (per class for classifiers, using that
+ *   class's gradients). See ml_goss_sample().
+ * - EFB (cfg.efb=1, LightGBM exclusive feature bundling): sparse
+ *   numeric features (nonzero fraction <= 1/2; 0 means "absent")
+ *   that rarely are nonzero together are bundled into one feature
+ *   with disjoint offset ranges, reducing the binned feature count.
+ *   Categorical and monotone-constrained features are never bundled.
+ *   Predict applies the same bundling transparently;
+ *   ml_hist_gbm_feature_importance still returns d_orig entries
+ *   (a bundle's gain is split equally among its members - an
+ *   attribution convention, not a measurement).
+ *   ml_hist_gbm_n_bundled_features() reports the reduced count.
+ *
  * Config sanitisation: a zeroed config is usable - n_estimators<=0
  * ->100, learning_rate<=0 ->0.1, max_depth==0 ->6, max_depth<0 ->
  * unlimited (internal safety cap 32), min_samples_leaf<=0 ->1,
@@ -561,6 +581,22 @@ typedef struct {
                                  Borrowed at fit time only. */
     int categorical_encoding; /* ML_GBM_CAT_NATIVE / _ORDERED_TARGET */
     double cat_prior_weight;  /* ordered-encoding prior weight; <=0 -> 1 */
+    /* --- GOSS / EFB (LightGBM-style) --- */
+    int goss;                 /* 1 = gradient-based one-side sampling.
+                                 Mutually exclusive with subsample<1:
+                                 when goss=1, subsample is IGNORED
+                                 (GOSS does its own row selection). */
+    double goss_top_rate;     /* fraction of largest-|gradient| rows
+                                 always kept; outside (0,1) -> 0.2 */
+    double goss_other_rate;   /* fraction of remaining rows sampled
+                                 (weights amplified by
+                                 (1-top_rate)/other_rate);
+                                 outside (0,1) -> 0.1 */
+    int efb;                  /* 1 = exclusive feature bundling of
+                                 sparse mutually-exclusive features
+                                 before binning (see MlEfb below) */
+    double efb_max_conflict_rate; /* tolerated bundle conflict rate;
+                                 <0 -> 0 */
 } MlHistGbmConfig;
 
 MlHistGbmConfig ml_hist_gbm_default_config(void);
@@ -865,5 +901,64 @@ int ml_bayes_opt(MlObjectiveFn fn, void *ctx,
                  const double *lo, const double *hi, int dim,
                  int n_init, int n_iter, MlRng *rng,
                  double *best_params, double *best_score);
+
+/* ================= GOSS / EFB / ONNX export ================= */
+/* GOSS row selection (LightGBM gradient-based one-side sampling).
+ * Keeps the ceil(top_rate*n) rows with largest |grad| (weight 1),
+ * samples ceil(other_rate*n) of the rest uniformly without
+ * replacement and gives them weight (1-top_rate)/other_rate.
+ * idx_out / weight_out are caller-allocated with room for n entries;
+ * returns the number selected, or -1 on bad input. If
+ * top_rate+other_rate >= 1 every row is selected with weight 1.
+ * Rates outside (0,1) fall back to top=0.2, other=0.1. Ties in
+ * |grad| break by row index, so a fixed rng seed is reproducible.
+ * rng may be NULL (fixed internal seed). */
+int ml_goss_sample(const double *grad, int n, double top_rate,
+                   double other_rate, MlRng *rng,
+                   int *idx_out, double *weight_out);
+
+/* Exclusive feature bundling (LightGBM EFB) as a standalone
+ * transformer. Sparse numeric features (nonzero fraction <= 1/2,
+ * 0 = absent) are greedily bundled (largest nonzero count first)
+ * into shared features when the conflict rate - rows where the
+ * candidate and an existing bundle member are both nonzero, over n
+ * - stays <= max_conflict_rate (<0 -> 0). Dense features and
+ * singleton bundles pass through unchanged. Inside a bundle each
+ * feature is encoded into its own disjoint unit interval
+ * (offset + scaled value, monotone within the feature, clipped to
+ * the fit-time nonzero range); an all-absent bundle encodes to 0,
+ * and NaN propagates when no member is nonzero. On a conflict
+ * (several members nonzero) the lowest-indexed member wins - the
+ * information loss LightGBM accepts, bounded by the conflict rate.
+ * Transform output is n x ml_efb_n_bundles(). */
+typedef struct MlEfb MlEfb;
+MlEfb *ml_efb_fit(const double *X, int n, int d, double max_conflict_rate);
+void ml_efb_transform(const MlEfb *e, const double *X, int n, double *out);
+int  ml_efb_n_bundles(const MlEfb *e);        /* bundled feature count */
+int  ml_efb_bundle_of(const MlEfb *e, int j); /* bundle of feature j, -1 bad */
+void ml_efb_free(MlEfb *e);
+
+/* Bundled feature count the trees actually see (== d when efb off). */
+int ml_hist_gbm_n_bundled_features(const MlHistGbm *m);
+
+/* ONNX export (hand-written protobuf, no external dependency).
+ * GBM: ai.onnx.ml TreeEnsembleRegressor / TreeEnsembleClassifier
+ * (opset 3), float32 input "input" [N,d], regressor output
+ * "variable" [N,1], classifier outputs "label" int64 [N] and
+ * "probabilities" [N,classes] (post_transform=SOFTMAX; the softmax
+ * over init_logits + lr*sum(tree_weights*leaf) matches
+ * ml_hist_gbm_predict_proba up to float32 rounding). Numeric
+ * (<= threshold), categorical (== code) and learned missing-value
+ * directions are all represented. NOT exportable (returns -1):
+ * models trained with EFB or ordered target encoding, because the
+ * preprocessing is not represented in the graph - retrain without
+ * them or apply the transform outside ONNX.
+ * MLP: standard ai.onnx ops (Gemm/Tanh[/Softmax], opset 13),
+ * float32; classifier output "probabilities", regressor "output".
+ * Thresholds/weights are stored float32, so ONNX predictions match
+ * the double-precision C model only to float32 accuracy.
+ * Returns 0 on success, -1 on bad input / I/O error. */
+int ml_hist_gbm_export_onnx(const MlHistGbm *m, const char *path);
+int ml_mlp_export_onnx(const MlMlp *m, const char *path);
 
 #endif
