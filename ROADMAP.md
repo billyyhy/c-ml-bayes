@@ -1,6 +1,6 @@
 # Roadmap
 
-Three libraries are the foundation. Expansion follows research needs,
+Four libraries are the foundation. Expansion follows research needs,
 one layer at a time, each verified against known answers before it
 is called done. No parity claims with scikit-learn / PyTorch / Stan.
 
@@ -12,6 +12,8 @@ is called done. No parity claims with scikit-learn / PyTorch / Stan.
 - **libquant** — Black-Scholes/Greeks/implied vol, performance
   metrics, next-bar backtest with costs/slippage, mean-variance
   (shrinkage covariance) and risk parity. Python binding pending.
+- **librl** (Phase 1) — bandits, MDP dynamic programming, tabular
+  TD, environments. Phase 2 (DQN/A2C/PPO on libml tensors) planned.
 - **libml** — tensor autodiff, NN/conv/attention/embedding/norms,
   classical ML, CART/random forest/gradient boosting, CV/metrics,
   scikit-learn-style Python binding.
