@@ -1,6 +1,6 @@
 # c-ml-bayes
 
-Two dependency-free C libraries for machine learning and Bayesian
+Three dependency-free C libraries for machine learning and Bayesian
 inference — built from scratch, verified layer by layer, with Python
 bindings for everyday use.
 
@@ -12,6 +12,7 @@ documented in each library's README.
 | Library | What it does |
 |---|---|
 | [`libbayes/`](libbayes/) | Reverse-mode autodiff, NUTS sampler (dual-averaging step size, diagonal/dense mass matrix), constraint transforms with Jacobians, MVN/LKJ, R-hat/ESS diagnostics, hierarchical logistic model |
+| [`libquant/`](libquant/) | Black-Scholes + Greeks + implied vol, performance metrics, event-driven backtest (next-bar execution, costs/slippage), mean-variance + risk parity |
 | [`libml/`](libml/) | Tensor autodiff, NN layers (conv2d, attention, embedding, layernorm, batchnorm, dropout), classical ML (linear/logistic/ridge, k-means, PCA), CART / random forest / gradient boosting, cross-validation and metrics |
 
 Both depend only on `libm`. Python bindings (ctypes, scikit-learn-style
@@ -21,6 +22,7 @@ Both depend only on `libm`. Python bindings (ctypes, scikit-learn-style
 
 ```sh
 cd libbayes && make test     # autodiff, NUTS, SBC, transforms, MVN/LKJ
+cd ../libquant && make test  # options, metrics, backtest, portfolio
 cd ../libml && make test     # tensor, classical, trees, deep layers, Python
 ```
 
