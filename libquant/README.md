@@ -135,8 +135,14 @@ models, not a production trading system; no broker connection.
   behind one no-lookahead callback: at close of bar t a policy sees
   bars up to t and returns next bar's stop price, sell fraction, or
   a close exit; gap-through fills at the open. I backtested them on
-  sector-ETF breakouts first -- none improved expectancy, tight
-  stops whipsawed -- so I keep them as risk-shape tools, not signals.
+  sector-ETF breakouts (1,740 paired entries): none improved
+  expectancy, fixed-percentage stops worsened the 5th percentile by
+  crystallising throwbacks, and tight stops whipsawed. The structure
+  level (Kovner) was near-free insurance -- CVaR95 -10.49% to -8.71%,
+  worst trade -31.57% to -16.83%. Scheduling rules with a Thompson
+  bandit also lost to always-Kovner. Full evidence:
+  `benchmarks/stop_loss_oos.md`. I keep them as benchmark controls and
+  risk-shape tools, not signals.
 
 ## Multithreading (OpenMP, optional)
 

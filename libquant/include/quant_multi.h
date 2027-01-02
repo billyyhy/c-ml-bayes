@@ -205,7 +205,9 @@ typedef struct {
   double max_leverage;         /* gross/equity cap enforced daily, 0=off */
   double max_turnover;         /* per-execution gross turnover cap, 0=off */
   double drawdown_stop;        /* fraction, 0=off */
-  double vol_target_annual;    /* 0=off */
+  double vol_target_annual;    /* 0=off; scale>1 borrows: set
+                                  margin_rate_annual to your financing
+                                  rate or leveraged backtests flatter */
   int vol_lookback;            /* bars of equity returns, <=0 -> 63 */
   double vol_max_scale;        /* cap on vol scale, <=0 -> 3 */
   double participation_cap;    /* fraction of bar volume, 0=off */
