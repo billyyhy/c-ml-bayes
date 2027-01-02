@@ -25,7 +25,8 @@ set(LIBQUANT_SOURCES
   src/backtest_multi2.c
   src/portfolio.c
   src/algo.c
-  src/fourier.c)
+  src/fourier.c
+  src/stop_policies.c)
 
 # Object library so static and shared share one compile (with PIC,
 # like the Makefile objects).
@@ -136,6 +137,10 @@ if(CML_BUILD_TESTS)
   target_link_libraries(libquant_test_mt PRIVATE quant)
   set_target_properties(libquant_test_mt PROPERTIES OUTPUT_NAME test_mt)
   add_test(NAME libquant_test_mt COMMAND libquant_test_mt)
+  add_executable(libquant_test_stops tests/test_stops.c)
+  target_link_libraries(libquant_test_stops PRIVATE quant)
+  set_target_properties(libquant_test_stops PROPERTIES OUTPUT_NAME test_stops)
+  add_test(NAME libquant_test_stops COMMAND libquant_test_stops)
   # Python binding test (needs NumPy; skipped if no interpreter).
   # The binding searches ../, ../build and ../../build/libquant for the
   # shared library, so both standalone and top-level builds work.

@@ -127,6 +127,17 @@ models, not a production trading system; no broker connection.
   and `tearsheet`
   (loads the optional tearsheet .so).
 
+- **Stop-loss policies** (`include/quant_stops.h`,
+  `src/stop_policies.c`): I implemented ten classic trader rules
+  (Minervini split, Kullamagi entry-day low, Brandt three-day
+  trailing, Raschke pullback low, PTJ time stop, Kovner technical
+  level, Dennis 2xATR, O'Neil -8%, Darvas box, Livermore key level)
+  behind one no-lookahead callback: at close of bar t a policy sees
+  bars up to t and returns next bar's stop price, sell fraction, or
+  a close exit; gap-through fills at the open. I backtested them on
+  sector-ETF breakouts first -- none improved expectancy, tight
+  stops whipsawed -- so I keep them as risk-shape tools, not signals.
+
 ## Multithreading (OpenMP, optional)
 
 Built with OpenMP by default (`OPENMP ?= 1` in the Makefile;
