@@ -78,7 +78,9 @@ also needs `libgomp-1.dll` findable, or build `OPENMP=0` to drop
 the dependency.
 
 [libbayes tour](docs/02-libbayes-tour.md) ·
-[libml tour](docs/03-libml-tour.md) · [Roadmap](ROADMAP.md)
+[libml tour](docs/03-libml-tour.md) · [Roadmap](ROADMAP.md) ·
+[master_stops example](examples/master_stops/) — Thompson dispatch
+over ten stop-loss rules (libquant + librl + libplot)
 
 MIT license. Issues/PRs welcome.
 
