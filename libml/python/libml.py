@@ -1,11 +1,14 @@
 """ctypes binding for libml (Phase D) - sklearn-style API.
 
-Covers classical ML, trees/forests/boosting, metrics, CV helpers and
-an MLP (C-side helper, one fit call). The tensor/autodiff and deep
-layers (conv/attention/embedding) are NOT bound: driving the graph
-op-by-op across ctypes would be slow and error-prone; use them from C.
-Memory: model handles are freed via __del__/close(); numpy arrays are
-copied to contiguous float64/int32 at the boundary.
+Covers classical ML, trees/forests/boosting, metrics, CV helpers, an
+MLP and sequence models (RNN/LSTM/GRU/Transformer regressors and
+classifiers, X shape (n, T, input_dim), predict (n, output_dim)).
+MLP/sequence training runs in C-side helpers (one fit call each).
+The tensor/autodiff graph and the remaining deep layers
+(conv/attention/embedding as standalone ops) are NOT bound: driving
+the graph op-by-op across ctypes would be slow and error-prone; use
+them from C. Memory: model handles are freed via __del__/close();
+numpy arrays are copied to contiguous float64/int32 at the boundary.
 """
 import ctypes, os
 import numpy as np
@@ -355,6 +358,256 @@ class MLPRegressor(_MlpExport, _HandleModel):
         X = _X(X); out = np.empty(X.shape[0])
         _lib.ml_mlp_predict(self._h, _dp(X), X.shape[0], _dp(out)); return out
     def score(self, X, y): return r2_score(y, self.predict(X))
+
+# ---------------- sequence models (C helper) ----------------
+class _SeqConfig(ctypes.Structure):
+    # Field order/types must match MlSeqConfig in include/libml.h.
+    _fields_ = [("kind", ctypes.c_int), ("hidden_dim", ctypes.c_int),
+                ("n_heads", ctypes.c_int), ("n_blocks", ctypes.c_int),
+                ("ffn_dim", ctypes.c_int), ("dropout", ctypes.c_double),
+                ("lr", ctypes.c_double), ("epochs", ctypes.c_int),
+                ("batch_size", ctypes.c_int), ("l2", ctypes.c_double),
+                ("seed", ctypes.c_ulonglong)]
+
+_SEQ_KINDS = {"rnn": 0, "lstm": 1, "gru": 2, "transformer": 3}
+
+def _X_seq(X):
+    X = np.ascontiguousarray(X, dtype=np.float64)
+    if X.ndim == 2:            # (n, T) univariate shorthand
+        X = np.ascontiguousarray(X[:, :, None])
+    if X.ndim != 3:
+        raise ValueError("X must be 3D (n, T, input_dim) "
+                         "(or 2D (n, T) for univariate sequences)")
+    if X.shape[0] == 0 or X.shape[1] == 0 or X.shape[2] == 0:
+        raise ValueError("X must be non-empty in every dimension")
+    return X
+
+class _SequenceBase(_HandleModel):
+    """Many-to-one sequence model; training is one C-side fit call.
+
+    kind: 'rnn' | 'lstm' | 'gru' | 'transformer'. Recurrent kinds
+    read the last hidden state h_T; the transformer projects each
+    token to hidden_dim, adds sinusoidal positional encoding, runs
+    n_blocks pre-norm encoder blocks + final LayerNorm and reads
+    the last token. hidden_dim must be divisible by n_heads for
+    the transformer. ffn_dim=None -> 2*hidden_dim (transformer
+    only). dropout applies during training only (on h_T for
+    recurrent kinds, inside the blocks for the transformer).
+    Adam with mini-batches shuffled per epoch; a fixed seed
+    reproduces training exactly. initial_loss_/loss_ are the
+    full-training-set loss (dropout off) before/after training.
+    save_params/load_params use the C LML1 parameter format;
+    architecture/hyperparameters are not stored in the file, so
+    loading needs a model built with the same dims (see
+    from_params)."""
+    _free = "ml_seq_model_free"
+    _kind = None               # fixed by subclasses; None = argument
+    _is_classifier = False
+    def __init__(self, kind=None, hidden_dim=32, n_heads=4, n_blocks=1,
+                 ffn_dim=None, dropout=0.0, lr=0.01, epochs=100,
+                 batch_size=32, l2=0.0, seed=2027, classes=None):
+        kind = self._kind if kind is None else kind
+        if kind is None:
+            raise ValueError("kind is required: one of "
+                             f"{sorted(_SEQ_KINDS)}")
+        if isinstance(kind, str):
+            if kind.lower() not in _SEQ_KINDS:
+                raise ValueError(f"kind must be one of "
+                                 f"{sorted(_SEQ_KINDS)}, got {kind!r}")
+            self.kind = kind.lower()
+        elif isinstance(kind, (int, np.integer)) \
+                and not isinstance(kind, bool) \
+                and int(kind) in _SEQ_KINDS.values():
+            self.kind = [k for k, v in _SEQ_KINDS.items()
+                         if v == int(kind)][0]
+        else:
+            raise ValueError(f"kind must be one of "
+                             f"{sorted(_SEQ_KINDS)}, got {kind!r}")
+        if self._kind is not None and self.kind != self._kind:
+            raise ValueError(f"{type(self).__name__} has fixed "
+                             f"kind={self._kind!r}")
+        self.hidden_dim, self.n_heads, self.n_blocks = \
+            hidden_dim, n_heads, n_blocks
+        self.ffn_dim, self.dropout = ffn_dim, dropout
+        self.lr, self.epochs, self.batch_size = lr, epochs, batch_size
+        self.l2, self.seed, self.classes = l2, seed, classes
+        self._h = None
+    def _cfg(self):
+        return _SeqConfig(_SEQ_KINDS[self.kind], self.hidden_dim,
+                          self.n_heads, self.n_blocks,
+                          0 if self.ffn_dim is None else self.ffn_dim,
+                          self.dropout, self.lr, self.epochs,
+                          self.batch_size, self.l2, self.seed)
+    def _check_fitted(self, X):
+        if not getattr(self, "_h", None):
+            raise ValueError(f"{type(self).__name__} is not fitted yet")
+        if X.shape[2] != self.input_dim_:
+            raise ValueError(f"X input_dim {X.shape[2]} != fitted "
+                             f"input_dim {self.input_dim_}")
+    def _finish_fit(self, X, output_dim):
+        self.input_dim_ = X.shape[2]
+        self.output_dim_ = output_dim
+        self.initial_loss_ = _lib.ml_seq_model_initial_loss(self._h)
+        self.loss_ = _lib.ml_seq_model_final_loss(self._h)
+        self.n_params_ = int(_lib.ml_seq_model_n_params(self._h))
+        return self
+    def _raw_predict(self, X):
+        X = _X_seq(X); self._check_fitted(X)
+        out = np.empty((X.shape[0], self.output_dim_))
+        _lib.ml_seq_model_predict(self._h, _dp(X), X.shape[0],
+                                  X.shape[1], _dp(out))
+        return out
+    def save_params(self, path):
+        if not getattr(self, "_h", None):
+            raise ValueError(f"{type(self).__name__} is not fitted yet")
+        rc = _lib.ml_seq_model_save_params(self._h, str(path).encode())
+        if rc != 0: raise ValueError("save_params failed")
+        return path
+    def load_params(self, path):
+        """Load parameters into this (fitted or from_params-created)
+        model; dims must match the saved model exactly."""
+        if not getattr(self, "_h", None):
+            raise ValueError("load_params needs a fitted model or "
+                             "from_params(); architecture is not "
+                             "stored in the parameter file")
+        rc = _lib.ml_seq_model_load_params(self._h, str(path).encode())
+        if rc != 0:
+            raise ValueError("load_params failed (missing file or "
+                             "architecture mismatch)")
+        return self
+    @classmethod
+    def from_params(cls, path, input_dim, output_dim=None, **kwargs):
+        """Create an untrained model with the given dims and load
+        saved parameters into it. output_dim is the regression
+        width (default 1) or, for classifiers, the class count
+        (required there, or pass classes=...). kwargs are the
+        constructor hyperparameters that affect architecture
+        (hidden_dim, n_heads, n_blocks, ffn_dim, kind)."""
+        model = cls(**kwargs)
+        if model._is_classifier:
+            n_out = output_dim or model.classes
+            if not n_out:
+                raise ValueError("classifier from_params needs "
+                                 "output_dim/classes")
+        else:
+            n_out = output_dim or 1
+        cfg = model._cfg()
+        model._h = _lib.ml_seq_model_new(
+            _SEQ_KINDS[model.kind], int(input_dim), int(n_out),
+            1 if model._is_classifier else 0, ctypes.byref(cfg))
+        if not model._h:
+            raise ValueError("could not create sequence model "
+                             "(check hidden_dim % n_heads)")
+        model.input_dim_, model.output_dim_ = int(input_dim), int(n_out)
+        if model._is_classifier: model._ncls = int(n_out)
+        model.initial_loss_ = model.loss_ = float("nan")
+        model.n_params_ = int(_lib.ml_seq_model_n_params(model._h))
+        return model.load_params(path)
+
+class SequenceRegressor(_SequenceBase):
+    """Sequence regressor, MSE loss. y: (n,) or (n, output_dim);
+    predict returns (n, output_dim). See _SequenceBase for params."""
+    def fit(self, X, y):
+        X = _X_seq(X)
+        y = np.ascontiguousarray(y, dtype=np.float64)
+        if y.ndim == 1: y = np.ascontiguousarray(y[:, None])
+        if y.ndim != 2 or y.shape[0] != X.shape[0] or y.shape[1] == 0:
+            raise ValueError("y must be (n,) or (n, output_dim) "
+                             "matching X")
+        self.close()
+        cfg = self._cfg()
+        self._h = _lib.ml_seq_regressor_fit(
+            _dp(X), _dp(y), X.shape[0], X.shape[1], X.shape[2],
+            y.shape[1], ctypes.byref(cfg))
+        if not self._h:
+            raise ValueError("sequence regressor fit failed "
+                             "(check hidden_dim % n_heads)")
+        return self._finish_fit(X, y.shape[1])
+    def predict(self, X): return self._raw_predict(X)
+    def score(self, X, y):
+        y = np.asarray(y, dtype=np.float64)
+        return r2_score(y.ravel(), self.predict(X).ravel())
+
+class SequenceClassifier(_SequenceBase):
+    """Sequence classifier, softmax cross-entropy. y: (n,) labels
+    in 0..classes-1 (classes inferred as max(y)+1 unless given)."""
+    _is_classifier = True
+    def fit(self, X, y):
+        X = _X_seq(X)
+        y = np.ascontiguousarray(y, dtype=np.int32)
+        if y.ndim != 1 or y.shape[0] != X.shape[0]:
+            raise ValueError("y must be 1D with len == n")
+        self._ncls = int(self.classes) if self.classes \
+            else int(y.max()) + 1
+        if self._ncls < 2 or y.min() < 0 or y.max() >= self._ncls:
+            raise ValueError("labels must be in 0..classes-1, "
+                             "classes >= 2")
+        self.close()
+        cfg = self._cfg()
+        self._h = _lib.ml_seq_classifier_fit(
+            _dp(X), _ip(y), X.shape[0], X.shape[1], X.shape[2],
+            self._ncls, ctypes.byref(cfg))
+        if not self._h:
+            raise ValueError("sequence classifier fit failed "
+                             "(check hidden_dim % n_heads)")
+        return self._finish_fit(X, self._ncls)
+    def predict_proba(self, X):
+        X = _X_seq(X); self._check_fitted(X)
+        out = np.empty((X.shape[0], self._ncls))
+        _lib.ml_seq_model_predict_proba(self._h, _dp(X), X.shape[0],
+                                        X.shape[1], _dp(out))
+        return out
+    def predict(self, X):
+        X = _X_seq(X); self._check_fitted(X)
+        out = np.empty(X.shape[0], np.int32)
+        _lib.ml_seq_model_predict_class(self._h, _dp(X), X.shape[0],
+                                        X.shape[1], _ip(out))
+        return out
+    def score(self, X, y): return accuracy_score(y, self.predict(X))
+
+class RNNRegressor(SequenceRegressor): _kind = "rnn"
+class LSTMRegressor(SequenceRegressor): _kind = "lstm"
+class GRURegressor(SequenceRegressor): _kind = "gru"
+class TransformerRegressor(SequenceRegressor): _kind = "transformer"
+class RNNClassifier(SequenceClassifier): _kind = "rnn"
+class LSTMClassifier(SequenceClassifier): _kind = "lstm"
+class GRUClassifier(SequenceClassifier): _kind = "gru"
+class TransformerClassifier(SequenceClassifier): _kind = "transformer"
+
+# argtypes/restype for every sequence-model entry point. Pointer
+# arguments must be declared VP/DP/IP: without argtypes ctypes
+# truncates heap handles to 32-bit ints (see _ARG note below).
+for _f in ("ml_seq_model_new", "ml_seq_regressor_fit",
+           "ml_seq_classifier_fit"):
+    getattr(_lib, _f).restype = VP
+for _f in ("ml_seq_model_initial_loss", "ml_seq_model_final_loss"):
+    getattr(_lib, _f).restype = ctypes.c_double
+for _f in ("ml_seq_model_kind", "ml_seq_model_input_dim",
+           "ml_seq_model_output_dim", "ml_seq_model_is_classifier",
+           "ml_seq_model_n_params", "ml_seq_model_save_params",
+           "ml_seq_model_load_params"):
+    getattr(_lib, _f).restype = ctypes.c_int
+_lib.ml_seq_model_free.restype = None
+_lib.ml_seq_model_predict.restype = None
+_lib.ml_seq_model_predict_proba.restype = None
+_lib.ml_seq_model_predict_class.restype = None
+_I2 = ctypes.c_int
+_lib.ml_seq_model_new.argtypes = [_I2, _I2, _I2, _I2, VP]
+_lib.ml_seq_regressor_fit.argtypes = [DP, DP, _I2, _I2, _I2, _I2, VP]
+_lib.ml_seq_classifier_fit.argtypes = [DP, IP, _I2, _I2, _I2, _I2, VP]
+_lib.ml_seq_model_predict.argtypes = [VP, DP, _I2, _I2, DP]
+_lib.ml_seq_model_predict_proba.argtypes = [VP, DP, _I2, _I2, DP]
+_lib.ml_seq_model_predict_class.argtypes = [VP, DP, _I2, _I2, IP]
+_lib.ml_seq_model_initial_loss.argtypes = [VP]
+_lib.ml_seq_model_final_loss.argtypes = [VP]
+_lib.ml_seq_model_kind.argtypes = [VP]
+_lib.ml_seq_model_input_dim.argtypes = [VP]
+_lib.ml_seq_model_output_dim.argtypes = [VP]
+_lib.ml_seq_model_is_classifier.argtypes = [VP]
+_lib.ml_seq_model_n_params.argtypes = [VP]
+_lib.ml_seq_model_save_params.argtypes = [VP, ctypes.c_char_p]
+_lib.ml_seq_model_load_params.argtypes = [VP, ctypes.c_char_p]
+_lib.ml_seq_model_free.argtypes = [VP]
 
 # ---------------- metrics ----------------
 def accuracy_score(y_true, y_pred):

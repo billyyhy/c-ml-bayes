@@ -71,6 +71,20 @@ solve (max error ~0.01), including lambda=0 and lambda=1 boundaries.
   annealing, approx-KL (Schulman k3) and clip-fraction monitoring.
 - **CartPole** env (classic gym dynamics) plus gridworld one-hot obs
   via the Phase 1 `RlEnv` interface.
+- **Policy handle + checkpoint** (`src/policy.c`):
+  `rl_ppo_train_policy` / `rl_dqn_train_policy` run the identical
+  training/eval/RNG sequence as `rl_ppo_train` / `rl_dqn_train`
+  (verified: same seed => identical stats) and additionally return
+  an opaque `RlPolicy` owning a deep copy of the trained net and
+  of `cfg->obs_scale`. `rl_policy_act` (PPO greedy/sample, DQN
+  argmax Q), `rl_policy_action_probs` (PPO), `rl_policy_q_values`
+  (DQN), `rl_policy_value` (PPO critic) take raw observations.
+  `rl_policy_save`/`rl_policy_load` use a binary checkpoint
+  (magic + version + kind/dims + obs_scale + weights, native byte
+  order -- same-platform format, no checksum); load validates
+  magic, version, kind, dims, nout consistency, exact file size
+  and finite weights/scale, returning NULL on any mismatch.
+  A2C/DDPG/TD3/SAC have no policy handle yet.
 
 ```c
 RlEnv env; rl_env_cartpole(&env);
@@ -158,8 +172,9 @@ double eval = rl_sac_train(&env,&cfg,&rng,&st);
 `python/librl.py` (ctypes + numpy) binds the whole public API:
 bandits, MDP dynamic programming, tabular TD, the built-in envs
 (gridworld/chain tabular, CartPole/one-hot gridworld generic,
-Pendulum/LQR continuous), the GAE/PPO/SAC helpers, `lqr_optimal`,
-and all six deep trainers. It loads `librl.dll`/`.so`/`.dylib` from
+Pendulum/LQR continuous), custom Python envs for the discrete
+trainers, PPO/DQN policy handles with checkpointing, the
+GAE/PPO/SAC helpers, `lqr_optimal`, and all six deep trainers. It loads `librl.dll`/`.so`/`.dylib` from
 the directory above `python/` (override with `LIBRL_SO`; on Windows
 the folder is registered via `os.add_dll_directory`). Every C
 function is declared with `argtypes`/`restype` and opaque handles
@@ -197,12 +212,66 @@ gridworld, Q-learning greedy-optimal 15/15, PPO CartPole eval
 shortened smoke runs there — their full multi-seed quality numbers
 are the C tests' above, not re-asserted in Python.
 
-Scope limits (deliberate): only the built-in environments — custom
-Python envs are not exposed, because the C trainers take C
-function-pointer envs and a ctypes callback env would put Python in
-the inner training loop; and there is no trained-policy handle or
-checkpointing, because the C API itself trains and evaluates in one
-call and returns stats only. The internal MLP is likewise unbound.
+Custom Python environments and policy checkpointing are exposed
+for the discrete trainers:
+
+```python
+class ChainEnv(rl.CustomEnv):
+    obs_dim = 1
+    n_actions = 2
+    def reset(self, seed):
+        self.x = 0
+        return [0.0]
+    def step(self, action):
+        self.x = max(0, min(4, self.x + (1 if action == 1 else -1)))
+        done = self.x == 4
+        return [self.x / 4], (1.0 if done else -0.01), done
+
+stats, policy = rl.train_ppo_policy(ChainEnv(), seed=1, hidden=32,
+    rollout=256, epochs=4, minibatch=64, total_steps=8192,
+    max_ep_steps=20, eval_episodes=20)   # eval 0.97 = optimal
+policy.act([0.0])        # 1 (right); policy.probs([0.0]) ~ [0.002, 0.998]
+policy.save("policy.bin")
+policy2 = rl.Policy.load("policy.bin")   # probs bitwise identical
+```
+
+`train_ppo`/`train_dqn` accept a custom env (subclass
+`rl.CustomEnv` or duck-type `obs_dim`/`n_actions`/`reset(seed)`/
+`step(action)`) and keep returning the stats dict;
+`return_policy=True` (or `train_ppo_policy`/`train_dqn_policy`)
+returns `(stats, Policy)`. `train_a2c` accepts custom envs too
+(stats only). `Policy` offers `act`/`probs` (PPO) / `q_values`
+(DQN) / `value` (PPO) / `save` / `Policy.load`; wrong-kind calls
+and corrupt/truncated/missing checkpoints raise `ValueError`.
+Reset seeds are derived deterministically from the training seed
+plus a reset counter (eval episodes reuse the same env object);
+custom envs get no default `obs_scale`. An exception inside
+`reset`/`step` cannot unwind through C: it is captured, the run
+finishes on dummy transitions, and the original exception is
+re-raised chained -- debug envs on a short `total_steps` first.
+
+Callback cost, measured (median of 3, trivial 4-dim custom env vs
+built-in CartPole at identical config, so the difference is the
+ctypes callback + Python `step`): the bridge itself is
+~11 us/step (A2C hidden=8: 11.4 vs 0.7 us/step end-to-end); at
+hidden=32, PPO 26.5 vs 12.0 us/step (~2.2x) and DQN 34.0 vs
+27.4 us/step (~1.2x, gradient-dominated). A heavier Python env
+widens the gap; built-in envs remain the fast path.
+
+There is deliberately no batch/vectorized env interface yet: the
+C trainers are single-env loops interleaving action selection,
+env stepping and updates (PPO rollout collection, DQN
+epsilon-greedy + replay insertion), so batching needs a new C
+trainer API taking a vector env (reset all / step an action array
+-> obs/reward/done arrays), with numpy arrays crossing the
+boundary so one callback serves N envs -- that is the planned
+route if custom-env throughput matters. Feeding precomputed
+transition arrays to DQN would be offline RL (different data
+distribution, no online exploration), not a batch version of the
+online trainer, and is not offered under that name.
+
+Remaining scope limits: no policy handles for A2C/DDPG/TD3/SAC,
+no custom continuous-action envs, internal MLP unbound.
 
 ## Roadmap
 

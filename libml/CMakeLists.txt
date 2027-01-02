@@ -26,6 +26,7 @@ set(LIBML_SOURCES
   src/trees2.c
   src/rnn.c
   src/transformer.c
+  src/seqmodel.c
   src/serialize.c
   src/preprocess.c
   src/hpo.c

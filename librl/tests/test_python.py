@@ -212,5 +212,139 @@ for name, fn, kw in (
     check("%s smoke finite stats" % name,
           np.isfinite(st["eval_return"]) and st["steps"] > 0)
 
+# --- custom env + policy checkpoint (PPO/DQN) ---
+# 5-state chain, obs = position/4, action 0=left 1=right, +1 on
+# reaching state 4 (terminal), -0.01/step otherwise.  Optimal
+# return from state 0 is 0.97 (4 rights); random ~0.3-0.6.
+import tempfile
+class ChainEnv(rl.CustomEnv):
+    obs_dim = 1
+    n_actions = 2
+    def reset(self, seed):
+        self.x = 0
+        return [0.0]
+    def step(self, action):
+        self.x = max(0, min(4, self.x + (1 if action == 1 else -1)))
+        done = self.x == 4
+        return [self.x / 4], (1.0 if done else -0.01), done
+
+st, pol = rl.train_ppo_policy(
+    ChainEnv(), seed=1, hidden=32, rollout=256, epochs=4,
+    minibatch=64, total_steps=8192, max_ep_steps=20, eval_episodes=20)
+print("custom-env PPO chain eval %.3f" % st["eval_return"])
+check("custom-env PPO learns chain (eval>0.9)", st["eval_return"] > 0.9)
+check("PPO policy metadata", pol.kind == "ppo" and pol.obs_dim == 1
+      and pol.n_actions == 2 and pol.hidden == 32)
+probs = pol.probs([0.0])
+check("PPO probs sum to 1, favour right",
+      abs(probs.sum() - 1) < 1e-12 and probs[1] > 0.9)
+check("PPO greedy act legal + optimal at start", pol.act([0.0]) == 1)
+check("PPO sampled act legal",
+      all(pol.act([0.0], greedy=False, seed=i) in (0, 1)
+          for i in range(20)))
+check("PPO value finite", np.isfinite(pol.value([0.0])))
+try:
+    pol.q_values([0.0]); q_err = False
+except ValueError:
+    q_err = True
+check("PPO q_values raises", q_err)
+
+with tempfile.TemporaryDirectory() as td:
+    path = os.path.join(td, "ppo.bin")
+    pol.save(path)
+    pol2 = rl.Policy.load(path)
+    check("PPO checkpoint probs bitwise identical",
+          np.array_equal(pol.probs([0.25]), pol2.probs([0.25])))
+    check("PPO checkpoint act identical",
+          pol.act([0.25]) == pol2.act([0.25])
+          and pol2.kind == "ppo" and pol2.hidden == 32)
+    pol2.close()
+    # corrupt / truncated / missing checkpoints must raise
+    with open(os.path.join(td, "bad.bin"), "wb") as f:
+        f.write(b"garbage" * 10)
+    with open(path, "rb") as f:
+        data = f.read()
+    with open(os.path.join(td, "trunc.bin"), "wb") as f:
+        f.write(data[:-8])
+    for name in ("bad.bin", "trunc.bin", "missing.bin"):
+        try:
+            rl.Policy.load(os.path.join(td, name)); raised = False
+        except ValueError:
+            raised = True
+        check("Policy.load %s raises" % name, raised)
+pol.close()
+
+st, pol = rl.train_dqn_policy(
+    ChainEnv(), seed=1, hidden=32, total_steps=6000, warmup=200,
+    buffer_size=5000, batch=32, eps_decay_steps=3000,
+    max_ep_steps=20, eval_episodes=20)
+print("custom-env DQN chain eval %.3f" % st["eval_return"])
+check("custom-env DQN learns chain (eval>0.9)", st["eval_return"] > 0.9)
+q = pol.q_values([0.0])
+check("DQN Q favours right at start", q.shape == (2,) and q[1] > q[0])
+check("DQN act = argmax Q", pol.act([0.0]) == int(np.argmax(q)) == 1)
+try:
+    pol.probs([0.0]); p_err = False
+except ValueError:
+    p_err = True
+check("DQN probs raises", p_err)
+with tempfile.TemporaryDirectory() as td:
+    path = os.path.join(td, "dqn.bin")
+    pol.save(path)
+    pol2 = rl.Policy.load(path)
+    check("DQN checkpoint Q bitwise identical",
+          np.array_equal(pol.q_values([0.5]), pol2.q_values([0.5]))
+          and pol2.kind == "dqn")
+    pol2.close()
+pol.close()
+
+# stats-only custom-env call keeps the old return shape, and the
+# policy variant does not change training (same seed => same stats)
+kw = dict(seed=1, hidden=32, rollout=256, epochs=4, minibatch=64,
+          total_steps=4096, max_ep_steps=20, eval_episodes=20)
+st_only = rl.train_ppo(ChainEnv(), **kw)
+st_pol, pol = rl.train_ppo_policy(ChainEnv(), **kw)
+check("train_ppo custom env stats-only shape",
+      isinstance(st_only, dict) and st_only == st_pol)
+pol.close()
+
+# built-in env + policy, and obs_scale carried into the policy
+st, pol = rl.train_dqn_policy("cartpole", seed=100, total_steps=3000,
+                              warmup=200, eval_episodes=10)
+check("built-in DQN policy act legal",
+      pol.act([0.0, 0.0, 0.0, 0.0]) in (0, 1) and pol.obs_dim == 4)
+pol.close()
+
+# env exception / bad obs propagate (captured across the C boundary)
+class BoomEnv(rl.CustomEnv):
+    obs_dim = 1
+    n_actions = 2
+    def reset(self, seed):
+        return [0.0]
+    def step(self, action):
+        raise RuntimeError("boom-step")
+try:
+    rl.train_ppo(BoomEnv(), seed=1, total_steps=128, rollout=64,
+                 eval_episodes=2)
+    raised = False
+except RuntimeError as exc:
+    raised = isinstance(exc.__cause__, RuntimeError)
+check("custom env exception re-raised with cause", raised)
+
+class BadObsEnv(rl.CustomEnv):
+    obs_dim = 3
+    n_actions = 2
+    def reset(self, seed):
+        return [0.0]
+    def step(self, action):
+        return [0.0], 0.0, True
+try:
+    rl.train_dqn(BadObsEnv(), seed=1, total_steps=50, warmup=10,
+                 eval_episodes=2)
+    raised = False
+except RuntimeError as exc:
+    raised = isinstance(exc.__cause__, ValueError)
+check("custom env bad obs re-raised with cause", raised)
+
 print("\n%d FAILURES" % fails if fails else "\nALL PASS")
 sys.exit(1 if fails else 0)

@@ -1,9 +1,11 @@
 #include "deep.h"
+#include "policy.h"
 
 /* DQN with replay buffer, target network (hard or soft), epsilon decay,
    Huber loss, optional Double DQN. Episode cap truncation bootstraps
    (only true env terminal zeroes the target). */
-double rl_dqn_train(RlEnv *env,const RlDqnConfig *cfg,RlRng *rng,RlTrainStats *stats){
+static double dqn_train_impl(RlEnv *env,const RlDqnConfig *cfg,RlRng *rng,RlTrainStats *stats,RlPolicy **out_policy){
+    if(out_policy) *out_policy=NULL;
     int d=env->obs_dim,nA=env->n_actions,cap=cfg->buffer_size;
     RlNet online,target;
     if(rl_net_init(&online,d,cfg->hidden,nA,sqrt(1.0/cfg->hidden),rng)<0) return -1e100;
@@ -91,6 +93,14 @@ double rl_dqn_train(RlEnv *env,const RlDqnConfig *cfg,RlRng *rng,RlTrainStats *s
         stats->eval_return=eval; stats->approx_kl=0; stats->clip_frac=0; }
     free(b_obs);free(b_next);free(b_rew);free(b_act);free(b_done);
     free(obs);free(nobs);free(so);free(out);free(X);free(Xn);free(dOut);free(idx);
+    if(out_policy)
+        *out_policy=rl_policy_from_net(RL_POLICY_DQN,&online,cfg->obs_scale);
     rl_net_free(&online); rl_net_free(&target);
     return eval;
+}
+double rl_dqn_train(RlEnv *env,const RlDqnConfig *cfg,RlRng *rng,RlTrainStats *stats){
+    return dqn_train_impl(env,cfg,rng,stats,NULL);
+}
+double rl_dqn_train_policy(RlEnv *env,const RlDqnConfig *cfg,RlRng *rng,RlTrainStats *stats,RlPolicy **out_policy){
+    return dqn_train_impl(env,cfg,rng,stats,out_policy);
 }

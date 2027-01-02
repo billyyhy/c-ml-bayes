@@ -1,9 +1,11 @@
 #include "deep.h"
+#include "policy.h"
 
 /* PPO: clipped surrogate, GAE, multi-epoch minibatch updates,
    approx-KL (k3) and clip-fraction monitoring. Advantage normalized
    per minibatch. LR linearly annealed to 0 over training. */
-double rl_ppo_train(RlEnv *env,const RlPpoConfig *cfg,RlRng *rng,RlTrainStats *stats){
+static double ppo_train_impl(RlEnv *env,const RlPpoConfig *cfg,RlRng *rng,RlTrainStats *stats,RlPolicy **out_policy){
+    if(out_policy) *out_policy=NULL;
     int d=env->obs_dim,nA=env->n_actions,T=cfg->rollout;
     RlNet net;
     if(rl_net_init(&net,d,cfg->hidden,nA+1,0.01,rng)<0) return -1e100;
@@ -91,6 +93,14 @@ double rl_ppo_train(RlEnv *env,const RlPpoConfig *cfg,RlRng *rng,RlTrainStats *s
     free(obs);free(so);free(out);free(probs);free(X);free(rew);free(val);
     free(logp);free(adv);free(ret);free(act);free(done_a);free(order);
     free(Xm);free(dOut);
+    if(out_policy)
+        *out_policy=rl_policy_from_net(RL_POLICY_PPO,&net,cfg->obs_scale);
     rl_net_free(&net);
     return eval;
+}
+double rl_ppo_train(RlEnv *env,const RlPpoConfig *cfg,RlRng *rng,RlTrainStats *stats){
+    return ppo_train_impl(env,cfg,rng,stats,NULL);
+}
+double rl_ppo_train_policy(RlEnv *env,const RlPpoConfig *cfg,RlRng *rng,RlTrainStats *stats,RlPolicy **out_policy){
+    return ppo_train_impl(env,cfg,rng,stats,out_policy);
 }

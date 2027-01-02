@@ -59,7 +59,7 @@ OMPFLAGS =
 endif
 SRCS = src/tensor.c src/nn.c src/classical.c src/trees.c src/cv_metrics.c \
        src/deep.c src/mlp.c src/classical2.c src/trees2.c src/rnn.c \
-       src/transformer.c src/serialize.c src/preprocess.c src/hpo.c \
+       src/transformer.c src/seqmodel.c src/serialize.c src/preprocess.c src/hpo.c \
        src/efb.c src/onnx.c
 OBJS = $(SRCS:.c=.o)
 TESTS = $(addsuffix $(EXEEXT),test_libml test_phaseb test_phasec test_tensor2 test_classical2 test_trees2 test_dl2 test_eng test_gbm2 test_gbm3 test_mt)

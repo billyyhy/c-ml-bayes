@@ -327,6 +327,41 @@ all-reduce + 容錯嘅工程量同收益唔成比例，仲會引入結果唔可�
   所以呢度嘅加速已接近 quota 上限，唔代表真 4 核機器嘅
   scaling；timing variance 亦大，中位數只作量級參考。
 
+## Sequence model Python binding（RNN/LSTM/GRU/Transformer）
+
+- C 層 helper `src/seqmodel.c`（opaque `MlSeqModel`，同 MLP 一樣
+  一次 fit call，唔逐 op 跨 ctypes）：`ml_seq_regressor_fit`
+  （MSE，y 係 n x output）/ `ml_seq_classifier_fit`（softmax CE，
+  y 係 0..classes-1 label），Adam mini-batch、每 epoch shuffle、
+  L2（只罰 weight matrix，唔罰 bias/LN gamma-beta）、seed 完全
+  可重現。`initial/final_loss` 係訓練前/後全訓練集 loss
+  （dropout off）。另有 `ml_seq_model_new`（未訓練模型）、
+  predict/proba/class、save/load params（LML1 格式；架構唔入檔，
+  load 要同 dims，mismatch 回 -1 且模型不變）
+- 架構（many-to-one，X 係 n x T x input）：recurrent 用 h_T +
+  linear head（dropout>0 時訓練期 drop h_T）；transformer 用
+  per-token input projection + sinusoidal positional encoding +
+  n_blocks pre-norm encoder block + final LayerNorm + last-token
+  head（hidden 要俾 n_heads 整除，ffn 預設 2*hidden）
+- Python：`SequenceRegressor/SequenceClassifier(kind=...)` 同
+  `RNN/LSTM/GRU/Transformer` + `Regressor/Classifier` 八個 class，
+  X `(n,T,input)`（2D `(n,T)` 當 univariate）、predict
+  `(n,output)`、classifier `predict_proba/predict/score`、
+  `initial_loss_/loss_/n_params_`、`save_params/load_params/
+  from_params`。所有新 ctypes 函數 argtypes+restype 齊全
+  （pointer 一律 VP/DP/IP，唔俾 handle 截斷做 32-bit int）
+- 驗證（tests/test_python.py，delayed-memory：第一 token
+  a∈{-1,+1} 加 cue channel，之後 T-1=9 步 noise，y=[a,a/2]；
+  n=192 train / 256 test、hidden 16、40 epochs）：RNN loss
+  0.873->0.0002、LSTM 0.623->0.0000、GRU（dropout 0.1+L2）
+  0.634->0.0009、Transformer 1.049->0.0001，test sign acc
+  全部 1.000、test MSE <=0.0008；LSTMClassifier loss
+  0.692->0.0002、acc 1.000；save/load predictions bitwise
+  identical、架構 mismatch raise、同 seed bitwise 重現
+- 邊界：單層 recurrent、無 bidirectional/packed sequence/masking、
+  無 lr schedule/gradient clipping；recurrent forward 仍 materialise
+  全 (n,T,hidden) stack（見 src/rnn.c），T 大時 graph 成本 O(T^2)
+
 ## 誠實邊界（未有 / 簡化）
 - Tensor：只有 double、只有 CPU、matmul/transpose 只支援 2D
   （batched matmul 只支援 3D）、無 slicing/view（reshape/permute
@@ -349,8 +384,9 @@ all-reduce + 容錯嘅工程量同收益唔成比例，仲會引入結果唔可�
 - 無 GPU、無 BLAS（matmul 係 naive triple loop，大 matrix 會慢過
   PyTorch 好多）；多線程有 histogram GBM、random forest、CV folds（OpenMP，可關）
 - API 唔跟 PyTorch/sklearn 簽名，係 C 風格重新設計
-- Python binding 未覆蓋：tensor/autodiff、conv/attention/embedding
-  等 deep 層（C only）；ctypes 每次 call 有固定 overhead，
+- Python binding 未覆蓋：tensor/autodiff graph、conv/embedding 等
+  deep 層 standalone op（C only；MLP 同 RNN/LSTM/GRU/Transformer
+  sequence model 已用 C helper 綁好，見上）；ctypes 每次 call 有固定 overhead，
   細數據逐行 predict 唔划算，要 batch 入；無 pandas 支援、
   無 sklearn estimator 協議（clone/get_params）、label 要係
   0..classes-1 連續整數
@@ -386,7 +422,7 @@ all-reduce + 容錯嘅工程量同收益唔成比例，仲會引入結果唔可�
 ## 之後可選方向
 - matmul cache blocking / BLAS 連結、concat/slice tensor op
 - UMAP、SVM 多分類、GP ARD
-- Tensor/deep 層 Python binding（需要 graph 封裝設計，唔係逐 op）
+- Tensor graph / conv / embedding Python binding（需要 graph 封裝設計，唔係逐 op；sequence model 已綁）
 - 同 prediction ledger pipeline 正式接駁（libml 特徵 -> libbayes 校準）
 
 ## 用法

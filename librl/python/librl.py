@@ -7,13 +7,41 @@ registered with os.add_dll_directory before loading.
 
 Coverage: bandits, finite-MDP dynamic programming, tabular TD,
 gridworld/chain/tabular + generic envs, and the deep trainers
-(DQN/A2C/PPO on CartPole/gridworld, DDPG/TD3/SAC on Pendulum/LQR)
-with the verified C-test configs as defaults.  What is NOT exposed:
-custom Python environments (the C trainers take C function-pointer
-envs; only the built-in envs are bound), trained-policy handles /
-checkpointing (the C API trains and evaluates in one call and returns
-stats only -- there is no policy object to act with afterwards), and
-the internal MLP.  Research only.
+(DQN/A2C/PPO on CartPole/gridworld or a custom Python env,
+DDPG/TD3/SAC on Pendulum/LQR) with the verified C-test configs as
+defaults.  PPO/DQN can also return a trained Policy handle
+(act/probs/Q/value, binary checkpoint save/load).  What is NOT
+exposed: policy handles for A2C/DDPG/TD3/SAC, custom continuous
+envs, and the internal MLP.  Research only.
+
+Custom environments: subclass CustomEnv (or duck-type it) with
+obs_dim / n_actions attributes, reset(seed) -> obs and
+step(action) -> (obs, reward, done), then pass an instance to
+train_ppo / train_dqn / train_a2c.  The bridge is a ctypes
+callback: EVERY reset/step crosses from C into Python, so a
+custom env puts Python in the inner training loop and is
+slower per step than a built-in C env.  Measured on the dev
+machine (median of 3, trivial 4-dim custom env vs built-in
+CartPole at identical config, so the difference is the callback
++ Python step): the callback bridge itself costs ~11 us/step
+(A2C hidden=8: 11.4 vs 0.7 us/step end-to-end); at hidden=32
+that is PPO 26.5 vs 12.0 us/step (~2.2x) and DQN 34.0 vs
+27.4 us/step (~1.2x, gradient-dominated).  The gap grows with
+Python-side env cost.  Prefer built-in envs, or keep custom-env
+step() cheap.
+
+There is deliberately NO batch/vectorized env interface yet:
+the C trainers are single-env loops that interleave action
+selection, env stepping and updates (PPO rollout collection,
+DQN epsilon-greedy + replay insertion), so batching is not a
+binding-layer change -- it needs a new C trainer API taking a
+vector env (reset all / step an action array -> obs/reward/done
+arrays), with the Python side exchanging numpy arrays so one
+callback serves N envs.  That is the planned route if custom-env
+throughput matters.  Feeding precomputed transition arrays to
+DQN would be offline RL (different data distribution, no online
+exploration), not a batch version of the online trainer, so it
+is not offered under that name.
 
 Quick start:
     import librl as rl
@@ -25,6 +53,8 @@ Quick start:
     Q, tail = rl.q_learning(env, episodes=30000, seed=42)
     stats = rl.train_ppo("cartpole", seed=200)   # eval_return ~200
     stats = rl.train_sac("pendulum", seed=400)   # eval_return ~-150
+    stats, policy = rl.train_ppo_policy(MyEnv(), seed=1)
+    policy.save("policy.bin"); policy2 = rl.Policy.load("policy.bin")
 """
 import ctypes
 import os
@@ -254,6 +284,23 @@ _SIGS = {
                           ctypes.POINTER(_TrainStats)]),
     "rl_sac_train": (_d, [_CEP, ctypes.POINTER(_SacConfig), _RP,
                           ctypes.POINTER(_TrainStats)]),
+    "rl_ppo_train_policy": (_d, [_EP, ctypes.POINTER(_PpoConfig), _RP,
+                                 ctypes.POINTER(_TrainStats),
+                                 ctypes.POINTER(_vp)]),
+    "rl_dqn_train_policy": (_d, [_EP, ctypes.POINTER(_DqnConfig), _RP,
+                                 ctypes.POINTER(_TrainStats),
+                                 ctypes.POINTER(_vp)]),
+    "rl_policy_kind": (_i, [_vp]),
+    "rl_policy_obs_dim": (_i, [_vp]),
+    "rl_policy_n_actions": (_i, [_vp]),
+    "rl_policy_hidden": (_i, [_vp]),
+    "rl_policy_act": (_i, [_vp, _dp, _i, _RP]),
+    "rl_policy_action_probs": (_i, [_vp, _dp, _dp]),
+    "rl_policy_q_values": (_i, [_vp, _dp, _dp]),
+    "rl_policy_value": (_i, [_vp, _dp, _dp]),
+    "rl_policy_save": (_i, [_vp, ctypes.c_char_p]),
+    "rl_policy_load": (_vp, [ctypes.c_char_p]),
+    "rl_policy_free": (None, [_vp]),
 }
 for _name, (_restype, _argtypes) in _SIGS.items():
     _fn = getattr(_lib, _name)
@@ -881,6 +928,281 @@ def sac_actor_grad_row(mean, log_std, eps, alpha, dQ_dact):
     return dmean, dlogstd
 
 
+
+# ---------------- trained policy handle ----------------
+class Policy:
+    """Trained PPO (actor-critic) or DQN (Q-net) policy handle.
+
+    Obtained from train_ppo/train_dqn with return_policy=True (or
+    train_ppo_policy/train_dqn_policy), or Policy.load(path).
+    Owns a copy of the trained net and of the training obs_scale,
+    so act/probs/q_values take RAW (unscaled) observations.
+    Checkpoint format is binary native byte order (same-platform;
+    see rl.h) with magic/version/dims validation on load."""
+
+    _KINDS = {0: "ppo", 1: "dqn"}
+
+    def __init__(self, _handle):
+        self._h = _handle
+        self._closed = False
+
+    @classmethod
+    def load(cls, path):
+        """Load a checkpoint written by Policy.save.  Raises
+        ValueError on a missing/corrupt/truncated/wrong-format
+        file (the C loader validates magic, version, kind, dims,
+        exact size and finite weights)."""
+        handle = _lib.rl_policy_load(os.fsencode(path))
+        if not handle:
+            raise ValueError(
+                f"cannot load policy checkpoint {path!r} "
+                "(missing, corrupt, truncated or wrong format)")
+        return cls(handle)
+
+    def _check_open(self):
+        if self._closed:
+            raise ValueError("policy is closed")
+
+    @property
+    def kind(self):
+        """'ppo' or 'dqn'."""
+        self._check_open()
+        return self._KINDS[_lib.rl_policy_kind(self._h)]
+
+    @property
+    def obs_dim(self):
+        self._check_open()
+        return _lib.rl_policy_obs_dim(self._h)
+
+    @property
+    def n_actions(self):
+        self._check_open()
+        return _lib.rl_policy_n_actions(self._h)
+
+    @property
+    def hidden(self):
+        self._check_open()
+        return _lib.rl_policy_hidden(self._h)
+
+    def _obs(self, obs):
+        obs = _arr(obs)
+        if obs.size != self.obs_dim:
+            raise ValueError(
+                f"obs must have {self.obs_dim} entries, got {obs.size}")
+        return obs
+
+    def act(self, obs, greedy=True, seed=0):
+        """Action for a raw observation.  PPO: greedy=argmax
+        logits, else sample from the policy (seed: int or Rng).
+        DQN: always argmax Q (greedy flag ignored -- a Q-net
+        defines no sampling distribution)."""
+        self._check_open()
+        obs = self._obs(obs)
+        a = _lib.rl_policy_act(self._h, _ptr(obs), int(bool(greedy)),
+                               ctypes.byref(_as_rng(seed)._s))
+        if a < 0:
+            raise ValueError("rl_policy_act failed")
+        return a
+
+    def probs(self, obs):
+        """PPO only: action probabilities (n_actions,), sum to 1.
+        Raises ValueError for a DQN policy (use q_values)."""
+        self._check_open()
+        obs = self._obs(obs)
+        out = np.empty(self.n_actions)
+        if _lib.rl_policy_action_probs(self._h, _ptr(obs),
+                                       _ptr(out)) != 0:
+            raise ValueError(
+                "probs() is only defined for PPO policies; "
+                "this is a DQN policy (use q_values())")
+        return out
+
+    def q_values(self, obs):
+        """DQN only: Q values (n_actions,).  Raises ValueError
+        for a PPO policy (use probs())."""
+        self._check_open()
+        obs = self._obs(obs)
+        out = np.empty(self.n_actions)
+        if _lib.rl_policy_q_values(self._h, _ptr(obs), _ptr(out)) != 0:
+            raise ValueError(
+                "q_values() is only defined for DQN policies; "
+                "this is a PPO policy (use probs())")
+        return out
+
+    def value(self, obs):
+        """PPO only: critic value V(obs)."""
+        self._check_open()
+        obs = self._obs(obs)
+        out = np.empty(1)
+        if _lib.rl_policy_value(self._h, _ptr(obs), _ptr(out)) != 0:
+            raise ValueError(
+                "value() is only defined for PPO policies")
+        return float(out[0])
+
+    def save(self, path):
+        """Write a binary checkpoint (see class docstring)."""
+        self._check_open()
+        if _lib.rl_policy_save(self._h, os.fsencode(path)) != 0:
+            raise OSError(f"cannot save policy checkpoint to {path!r}")
+
+    def close(self):
+        if not self._closed:
+            _lib.rl_policy_free(self._h)
+            self._h = None
+            self._closed = True
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+
+    def __del__(self):
+        if hasattr(self, "_closed"):
+            self.close()
+
+
+# ---------------- custom Python environments ----------------
+class CustomEnv:
+    """Base class / protocol for a custom discrete-action env.
+
+    Subclass (or duck-type: any object with these attributes and
+    methods works) and pass an instance to train_ppo, train_dqn
+    or train_a2c:
+
+        class MyEnv(rl.CustomEnv):
+            obs_dim = 4
+            n_actions = 2
+            def reset(self, seed):
+                self.rng = np.random.default_rng(seed)
+                ...
+                return obs            # array-like, obs_dim floats
+            def step(self, action):
+                ...
+                return obs, reward, done
+
+    Contract:
+    - reset(seed) receives a fresh deterministic seed on every
+      reset (derived from the training seed + a reset counter,
+      including the post-training eval episodes, which reuse the
+      same env object).  Seed your own RNG from it for
+      reproducibility; step() gets no seed.
+    - step(action) returns (obs, reward, done); done=True means
+      terminal (the trainer resets immediately; the returned obs
+      is the terminal obs).  Episode-length caps are the
+      trainer's max_ep_steps, not the env's.
+    - obs must be finite floats of length obs_dim and reward a
+      finite float; violations raise after the training call.
+    - An exception in reset/step cannot unwind through C: it is
+      captured, the trainer finishes the run on dummy
+      transitions, and the original exception is re-raised
+      (chained) when training returns.  Fix env bugs on a short
+      total_steps run first.
+
+    Speed: every reset/step is a ctypes callback into Python
+    (~11 us/step bridge overhead measured for a trivial env;
+    ~2.2x end-to-end for PPO at hidden=32, ~1.2x for the
+    gradient-dominated DQN -- module docstring has the full
+    numbers), more if step() is heavy.  No batch/vectorized
+    interface exists yet (see the module docstring for why, and
+    the planned design)."""
+
+    obs_dim = None
+    n_actions = None
+
+    def reset(self, seed):
+        raise NotImplementedError
+
+    def step(self, action):
+        raise NotImplementedError
+
+
+def _is_custom_env(env):
+    return all(hasattr(env, attr) for attr in
+               ("obs_dim", "n_actions", "reset", "step"))
+
+
+class _CustomEnvBridge:
+    """Wraps a CustomEnv as a C RlEnv of ctypes callbacks.
+    Callback objects are kept alive on self for the whole
+    training call; errors are captured in self.error."""
+
+    def __init__(self, py_env, base_seed):
+        obs_dim, n_actions = py_env.obs_dim, py_env.n_actions
+        if not (isinstance(obs_dim, (int, np.integer)) and obs_dim > 0):
+            raise ValueError("custom env obs_dim must be a positive int")
+        if not (isinstance(n_actions, (int, np.integer))
+                and n_actions > 0):
+            raise ValueError(
+                "custom env n_actions must be a positive int")
+        self.py_env = py_env
+        self.obs_dim, self.n_actions = int(obs_dim), int(n_actions)
+        self.name = None       # no built-in obs_scale default
+        self.error = None
+        self._base_seed = int(base_seed)
+        self._resets = 0
+        self._reset_cb = _EnvReset(self._reset)
+        self._step_cb = _EnvStep(self._step)
+        self._destroy_cb = _EnvDestroy(lambda env_ptr: None)
+        e = _Env()
+        e.obs_dim, e.n_actions, e.ctx = self.obs_dim, self.n_actions, None
+        e.reset, e.step, e.destroy = (self._reset_cb, self._step_cb,
+                                      self._destroy_cb)
+        self._e = e
+
+    def _next_seed(self):
+        seed = (self._base_seed
+                + self._resets * 0x9E3779B97F4A7C15) & ((1 << 63) - 1)
+        self._resets += 1
+        return seed
+
+    def _write_obs(self, obs, obs_ptr):
+        obs = np.ascontiguousarray(
+            np.asarray(obs, dtype=np.float64).ravel())
+        if obs.size != self.obs_dim:
+            raise ValueError(
+                f"custom env obs must have {self.obs_dim} entries, "
+                f"got {obs.size}")
+        if not np.isfinite(obs).all():
+            raise ValueError("custom env obs must be finite")
+        ctypes.memmove(ctypes.cast(obs_ptr, _vp).value,
+                       obs.ctypes.data, obs.nbytes)
+
+    def _zero_obs(self, obs_ptr):
+        zeros = np.zeros(self.obs_dim)
+        ctypes.memmove(ctypes.cast(obs_ptr, _vp).value,
+                       zeros.ctypes.data, zeros.nbytes)
+
+    def _reset(self, env_ptr, rng_ptr, obs_ptr):
+        if self.error is not None:
+            self._zero_obs(obs_ptr)
+            return
+        try:
+            self._write_obs(self.py_env.reset(self._next_seed()), obs_ptr)
+        except Exception as exc:  # cannot unwind through C
+            self.error = exc
+            self._zero_obs(obs_ptr)
+
+    def _step(self, env_ptr, action, rng_ptr, obs_ptr, done_ptr):
+        if self.error is not None:
+            self._zero_obs(obs_ptr)
+            done_ptr[0] = 1
+            return 0.0
+        try:
+            obs, reward, done = self.py_env.step(int(action))
+            reward = float(reward)
+            if not np.isfinite(reward):
+                raise ValueError("custom env reward must be finite")
+            self._write_obs(obs, obs_ptr)
+            done_ptr[0] = int(bool(done))
+            return reward
+        except Exception as exc:  # cannot unwind through C
+            self.error = exc
+            self._zero_obs(obs_ptr)
+            done_ptr[0] = 1
+            return 0.0
+
+
 # ---------------- deep trainers ----------------
 # Defaults are the verified configs from tests/test_deep.c and
 # tests/test_cont.c (see README for the seed-by-seed results; DQN in
@@ -957,20 +1279,56 @@ def _stats_dict(st):
     return {name: getattr(st, name) for name, _ in _TrainStats._fields_}
 
 
-def _train_discrete(fn_name, struct_cls, defaults, env, seed, overrides):
+def _train_discrete(fn_name, struct_cls, defaults, env, seed, overrides,
+                    return_policy=False):
     own = isinstance(env, str)
+    bridge = None
     if own:
         env = {"cartpole": Env.cartpole,
                "gridworld": Env.gridworld}[env]()
-    elif not isinstance(env, Env):
-        raise TypeError("env must be 'cartpole', 'gridworld' or an Env")
+    elif isinstance(env, Env):
+        pass
+    elif _is_custom_env(env):
+        # Custom-env reset seeds derive from the training seed
+        # (an Rng seed contributes its current state, unconsumed).
+        base_seed = seed._s.s if isinstance(seed, Rng) else int(seed)
+        bridge = _CustomEnvBridge(env, base_seed)
+        env = bridge
+    else:
+        raise TypeError(
+            "env must be 'cartpole', 'gridworld', an Env, or a "
+            "custom env (obs_dim/n_actions/reset/step; see CustomEnv)")
+    policy = None
     try:
         cfg, _keep = _make_config(struct_cls, defaults, overrides,
                                   env.obs_dim, env.name)
         st = _TrainStats()
-        _lib_fn = getattr(_lib, fn_name)
-        _lib_fn(ctypes.byref(env._e), ctypes.byref(cfg),
+        if return_policy:
+            handle = _vp()
+            getattr(_lib, fn_name + "_policy")(
+                ctypes.byref(env._e), ctypes.byref(cfg),
+                ctypes.byref(_as_rng(seed)._s), ctypes.byref(st),
+                ctypes.byref(handle))
+            if handle.value:
+                policy = Policy(handle.value)
+        else:
+            getattr(_lib, fn_name)(
+                ctypes.byref(env._e), ctypes.byref(cfg),
                 ctypes.byref(_as_rng(seed)._s), ctypes.byref(st))
+        if bridge is not None and bridge.error is not None:
+            if policy is not None:
+                policy.close()
+            raise RuntimeError(
+                "custom env raised during training "
+                f"({bridge.error!r}); the run finished on dummy "
+                "transitions and its stats/policy are discarded"
+            ) from bridge.error
+        if return_policy:
+            if policy is None:
+                raise RuntimeError(
+                    f"{fn_name}_policy returned no policy handle "
+                    "(allocation failure?)")
+            return _stats_dict(st), policy
         return _stats_dict(st)
     finally:
         if own:
@@ -1000,27 +1358,51 @@ def _train_continuous(fn_name, struct_cls, defaults, algo, env, seed,
             env.close()
 
 
-def train_dqn(env="cartpole", seed=100, **overrides):
+def train_dqn(env="cartpole", seed=100, return_policy=False, **overrides):
     """Train DQN (replay + target net + Double-DQN switch) and eval
-    greedily.  Returns stats dict (eval_return, train_first/last,
-    episodes, steps, ...).  Note the honest C-test result: DQN solves
-    CartPole on only 1/3 seeds (mean eval 135); PPO is reliable."""
+    greedily.  env: 'cartpole', 'gridworld', an Env, or a custom
+    env (see CustomEnv; callback per step, slower -- module
+    docstring).  Returns stats dict (eval_return,
+    train_first/last, episodes, steps, ...), or (stats, Policy)
+    with return_policy=True.  Note the honest C-test result: DQN
+    solves CartPole on only 1/3 seeds (mean eval 135); PPO is
+    reliable.  Custom envs get no default obs_scale (pass
+    obs_scale=[...] if your obs need dividing down)."""
     return _train_discrete("rl_dqn_train", _DqnConfig, _DQN_DEFAULTS,
-                           env, seed, overrides)
+                           env, seed, overrides,
+                           return_policy=return_policy)
+
+
+def train_dqn_policy(env="cartpole", seed=100, **overrides):
+    """train_dqn with return_policy=True: returns (stats, Policy)."""
+    return train_dqn(env, seed=seed, return_policy=True, **overrides)
 
 
 def train_a2c(env="gridworld", seed=300, **overrides):
     """Train A2C (GAE).  Default env is the verified one-hot
-    gridworld (eval -6.0 = optimal); 'cartpole' also works."""
+    gridworld (eval -6.0 = optimal); 'cartpole' and custom envs
+    (see CustomEnv) also work.  Stats only -- no policy handle
+    for A2C yet."""
     return _train_discrete("rl_a2c_train", _A2cConfig, _A2C_DEFAULTS,
                            env, seed, overrides)
 
 
-def train_ppo(env="cartpole", seed=200, **overrides):
-    """Train PPO (clipped surrogate + GAE).  Verified: solves
-    CartPole 3/3 seeds (eval ~200 at the 200-step cap)."""
+def train_ppo(env="cartpole", seed=200, return_policy=False, **overrides):
+    """Train PPO (clipped surrogate + GAE).  env: 'cartpole',
+    'gridworld', an Env, or a custom env (see CustomEnv; callback
+    per step, slower -- module docstring).  Returns stats dict,
+    or (stats, Policy) with return_policy=True.  Verified: solves
+    CartPole 3/3 seeds (eval ~200 at the 200-step cap).  Custom
+    envs get no default obs_scale (pass obs_scale=[...] if your
+    obs need dividing down)."""
     return _train_discrete("rl_ppo_train", _PpoConfig, _PPO_DEFAULTS,
-                           env, seed, overrides)
+                           env, seed, overrides,
+                           return_policy=return_policy)
+
+
+def train_ppo_policy(env="cartpole", seed=200, **overrides):
+    """train_ppo with return_policy=True: returns (stats, Policy)."""
+    return train_ppo(env, seed=seed, return_policy=True, **overrides)
 
 
 def train_ddpg(env="pendulum", seed=400, **overrides):

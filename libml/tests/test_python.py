@@ -249,6 +249,93 @@ with tempfile.TemporaryDirectory() as td:
           b"Gemm" in data2 and b"Tanh" in data2 and b"Softmax" in data2)
 
 
+# ---- sequence models: delayed-memory regression + classifier ----
+# x[:,0,0] = a in {-1,+1} with cue channel x[:,0,1]=1, remaining
+# steps are noise; y = [a, a/2]. Solving it needs carrying (or
+# attending back to) the first token across T-1 noise steps.
+def _delayed_memory(n, T=10, seed=0):
+    r = np.random.default_rng(seed)
+    a = r.choice([-1.0, 1.0], size=n)
+    Xs = np.zeros((n, T, 2))
+    Xs[:, :, 0] = r.normal(scale=0.5, size=(n, T))
+    Xs[:, 0, 0] = a; Xs[:, 0, 1] = 1.0
+    return Xs, np.column_stack([a, 0.5*a]), a
+
+Xs, ys, _ = _delayed_memory(192, seed=1)
+Xs_te, ys_te, a_te = _delayed_memory(256, seed=2)
+seq_models = {}
+for name, cls, kw in [
+        ("RNNRegressor", libml.RNNRegressor, {}),
+        ("LSTMRegressor", libml.LSTMRegressor, {}),
+        ("GRURegressor", libml.GRURegressor,
+         {"dropout": 0.1, "l2": 1e-4}),
+        ("TransformerRegressor", libml.TransformerRegressor,
+         {"n_heads": 4, "n_blocks": 1})]:
+    m = cls(hidden_dim=16, epochs=40, lr=0.01, batch_size=32,
+            seed=3, **kw).fit(Xs, ys)
+    seq_models[name] = m
+    pred = m.predict(Xs_te)
+    sign_acc = np.mean((pred[:, 0] > 0) == (a_te > 0))
+    print(f"  {name} loss {m.initial_loss_:.4f}->{m.loss_:.4f} "
+          f"test_mse={np.mean((pred-ys_te)**2):.4f} "
+          f"sign_acc={sign_acc:.3f} n_params={m.n_params_}")
+    check(f"{name} delayed-memory learns (loss<0.1x, acc>0.9)",
+          pred.shape == (256, 2) and m.loss_ < 0.1*m.initial_loss_
+          and sign_acc > 0.9 and np.mean((pred-ys_te)**2) < 0.25)
+
+# classifier head (softmax CE) on the same task, sign of a
+clf = libml.LSTMClassifier(hidden_dim=16, epochs=30, lr=0.01,
+                           batch_size=32, seed=3).fit(
+                               Xs, (ys[:, 0] > 0).astype(int))
+proba = clf.predict_proba(Xs_te)
+print(f"  LSTMClassifier loss {clf.initial_loss_:.4f}->"
+      f"{clf.loss_:.4f} acc={clf.score(Xs_te, (a_te > 0).astype(int)):.3f}")
+check("LSTMClassifier delayed-memory acc>0.9, proba rows sum to 1",
+      clf.score(Xs_te, (a_te > 0).astype(int)) > 0.9
+      and proba.shape == (256, 2)
+      and np.allclose(proba.sum(1), 1.0))
+clf.close()
+
+# unified kind= API, seed reproducibility, 2D univariate shorthand
+r1 = libml.SequenceRegressor(kind="rnn", hidden_dim=8, epochs=5,
+                             seed=9).fit(Xs[:, :, 0], ys[:, 0])
+r2 = libml.SequenceRegressor(kind="rnn", hidden_dim=8, epochs=5,
+                             seed=9).fit(Xs[:, :, 0], ys[:, 0])
+check("SequenceRegressor kind= + 2D X + seed reproducible",
+      r1.predict(Xs_te[:, :, 0]).shape == (256, 1)
+      and np.array_equal(r1.predict(Xs_te[:, :, 0]),
+                         r2.predict(Xs_te[:, :, 0])))
+r1.close(); r2.close()
+try:
+    libml.SequenceRegressor(kind="bogus"); _bad = False
+except ValueError:
+    _bad = True
+check("SequenceRegressor bad kind raises", _bad)
+try:
+    libml.LSTMRegressor().predict(Xs_te); _bad = False
+except ValueError:
+    _bad = True
+check("SequenceRegressor predict before fit raises", _bad)
+
+# save/load params round-trip (architecture supplied by caller)
+with tempfile.TemporaryDirectory() as td:
+    p_seq = os.path.join(td, "lstm_params.bin")
+    seq_models["LSTMRegressor"].save_params(p_seq)
+    loaded = libml.LSTMRegressor.from_params(
+        p_seq, input_dim=2, output_dim=2, hidden_dim=16)
+    check("LSTMRegressor save/load params predictions identical",
+          np.array_equal(loaded.predict(Xs_te),
+                         seq_models["LSTMRegressor"].predict(Xs_te)))
+    loaded.close()
+    try:
+        libml.LSTMRegressor.from_params(p_seq, input_dim=2,
+                                        output_dim=2, hidden_dim=8)
+        _bad = False
+    except ValueError:
+        _bad = True
+    check("LSTMRegressor load_params arch mismatch raises", _bad)
+for m in seq_models.values(): m.close()
+
 # integration pipeline libml + libbayes
 from libml_libbayes_pipeline import main as pipeline
 out = pipeline()

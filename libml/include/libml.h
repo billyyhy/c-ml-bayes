@@ -1000,4 +1000,86 @@ int ml_hist_gbm_n_bundled_features(const MlHistGbm *m);
 int ml_hist_gbm_export_onnx(const MlHistGbm *m, const char *path);
 int ml_mlp_export_onnx(const MlMlp *m, const char *path);
 
+/* ================= Sequence model helper (RNN/LSTM/GRU/Transformer) ================= */
+/* Many-to-one sequence model trained in one C-side fit call (Adam,
+ * mini-batches, per-epoch shuffle), so language bindings need one
+ * call instead of driving the tensor graph op-by-op across an FFI
+ * boundary (same rationale as the MlMlp helper). X is row-major
+ * n x T x input_dim; the head reads one representation per sequence:
+ *  - recurrent kinds: h_T (last hidden state) -> linear head;
+ *    cfg.dropout > 0 drops h_T during training only.
+ *  - ML_SEQ_TRANSFORMER: per-token input projection to hidden_dim,
+ *    sinusoidal positional encoding, n_blocks pre-norm encoder
+ *    blocks (dropout inside the blocks), final LayerNorm, then the
+ *    last token's representation -> linear head. hidden_dim must be
+ *    divisible by n_heads.
+ * Regressor: y is n x output_dim, MSE loss. Classifier: y is n
+ * labels in 0..classes-1, softmax cross-entropy, output_dim ==
+ * classes. L2 penalty is cfg.l2 * sum(W^2) over weight matrices
+ * only (not biases / LayerNorm gamma+beta). A fixed cfg.seed
+ * reproduces init, shuffling and dropout exactly.
+ * Config defaults (non-positive / NaN fields): hidden_dim 32,
+ * n_heads 4, n_blocks 1, ffn_dim 2*hidden_dim, lr 0.01, epochs 100,
+ * batch_size 32, l2 0, dropout 0 (clamped to [0, 0.9]). cfg may be
+ * NULL (all defaults, kind ML_SEQ_RNN for the fit helpers).
+ * initial/final loss are the full-training-set loss with dropout
+ * off, evaluated before/after training (NaN for an untrained model
+ * from ml_seq_model_new). Predict is deterministic (dropout off)
+ * and accepts any T >= 1, not only the training T.
+ * Limitations: single recurrent layer, no bidirectionality, no
+ * packed/variable-length sequences or masking, no lr schedule or
+ * gradient clipping. Fit returns NULL on invalid arguments
+ * (including classifier labels outside 0..classes-1 and
+ * hidden_dim % n_heads != 0 for the transformer). */
+enum { ML_SEQ_RNN = 0, ML_SEQ_LSTM = 1, ML_SEQ_GRU = 2,
+       ML_SEQ_TRANSFORMER = 3 };
+typedef struct MlSeqModel MlSeqModel;
+typedef struct {
+    int kind;                 /* ML_SEQ_* */
+    int hidden_dim;
+    int n_heads;              /* transformer only */
+    int n_blocks;             /* transformer only */
+    int ffn_dim;              /* transformer FFN width; <=0 -> 2*hidden */
+    double dropout;           /* [0, 0.9], training only */
+    double lr;                /* Adam */
+    int epochs;
+    int batch_size;           /* rows per step; >= n = full batch */
+    double l2;
+    unsigned long long seed;
+} MlSeqConfig;
+/* Untrained model (e.g. to load saved params into). The explicit
+ * kind argument overrides cfg->kind. */
+MlSeqModel *ml_seq_model_new(int kind, int input_dim, int output_dim,
+                             int is_classifier, const MlSeqConfig *cfg);
+MlSeqModel *ml_seq_regressor_fit(const double *X, const double *y,
+                                 int n, int T, int input_dim,
+                                 int output_dim, const MlSeqConfig *cfg);
+MlSeqModel *ml_seq_classifier_fit(const double *X, const int *y,
+                                  int n, int T, int input_dim,
+                                  int classes, const MlSeqConfig *cfg);
+/* Raw head output, n x output_dim (logits for a classifier). */
+void   ml_seq_model_predict(const MlSeqModel *m, const double *X,
+                            int n, int T, double *out);
+/* Softmax probabilities, n x classes (classifier; on a regressor it
+ * still softmaxes the raw output rows). */
+void   ml_seq_model_predict_proba(const MlSeqModel *m, const double *X,
+                                  int n, int T, double *out);
+void   ml_seq_model_predict_class(const MlSeqModel *m, const double *X,
+                                  int n, int T, int *out);
+double ml_seq_model_initial_loss(const MlSeqModel *m);
+double ml_seq_model_final_loss(const MlSeqModel *m);
+int    ml_seq_model_kind(const MlSeqModel *m);
+int    ml_seq_model_input_dim(const MlSeqModel *m);
+int    ml_seq_model_output_dim(const MlSeqModel *m);
+int    ml_seq_model_is_classifier(const MlSeqModel *m);
+int    ml_seq_model_n_params(const MlSeqModel *m);
+/* Parameter save/load via the LML1 format (ml_params_save/load).
+ * Load validates count and every shape against this model first,
+ * so the target must have the same kind/dims/blocks; a failed load
+ * (-1) leaves the model untouched. Architecture/hyperparameters
+ * are NOT stored in the file. */
+int    ml_seq_model_save_params(const MlSeqModel *m, const char *path);
+int    ml_seq_model_load_params(MlSeqModel *m, const char *path);
+void   ml_seq_model_free(MlSeqModel *m);   /* NULL-safe */
+
 #endif

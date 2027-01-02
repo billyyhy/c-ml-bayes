@@ -42,12 +42,12 @@ PICFLAGS = -fPIC
 IMPLIB =
 endif
 PYTHON ?= python3
-SRC = src/bandit.c src/mdp.c src/envs.c src/td.c src/nn.c src/dqn.c src/a2c.c src/ppo.c src/cenvs.c src/ddpg.c src/td3.c src/sac.c
+SRC = src/bandit.c src/mdp.c src/envs.c src/td.c src/nn.c src/dqn.c src/a2c.c src/ppo.c src/policy.c src/cenvs.c src/ddpg.c src/td3.c src/sac.c
 OBJ = $(SRC:.c=.o)
 all: librl.a librl.$(SHLIB_EXT) test_rl$(EXEEXT) test_deep$(EXEEXT) test_cont$(EXEEXT)
 librl.a: $(OBJ)
 	ar rcs $@ $^
-src/%.o: src/%.c include/rl.h src/nn.h src/deep.h src/cont.h
+src/%.o: src/%.c include/rl.h src/nn.h src/deep.h src/cont.h src/policy.h
 	$(CC) $(CFLAGS) -c $< -o $@
 librl.$(SHLIB_EXT): $(SRC) include/rl.h
 	$(CC) $(CFLAGS) $(PICFLAGS) -shared $(SRC) $(LDLIBS) $(IMPLIB) -o $@

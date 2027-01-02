@@ -23,6 +23,7 @@ set(LIBRL_SOURCES
   src/dqn.c
   src/a2c.c
   src/ppo.c
+  src/policy.c
   src/cenvs.c
   src/ddpg.c
   src/td3.c

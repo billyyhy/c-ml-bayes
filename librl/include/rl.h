@@ -151,6 +151,48 @@ typedef struct {
 } RlPpoConfig;
 double rl_ppo_train(RlEnv *env,const RlPpoConfig *cfg,RlRng *rng,RlTrainStats *stats);
 
+/* ---------- Trained policy handle + checkpoint ----------
+   Opaque handle owning a deep copy of the trained net and of
+   cfg->obs_scale (so act/probs/Q apply the same obs scaling the
+   trainer used). The *_train_policy variants behave exactly like
+   rl_ppo_train / rl_dqn_train -- same training, same eval, same
+   RNG consumption and seed results, whether or not a policy is
+   requested -- and additionally hand back the policy through
+   out_policy (set to NULL first; NULL on allocation failure even
+   if training succeeded). Caller frees with rl_policy_free.
+   A2C/DDPG/TD3/SAC have no policy handle yet. */
+typedef enum { RL_POLICY_PPO=0, RL_POLICY_DQN=1 } RlPolicyKind;
+typedef struct RlPolicy RlPolicy;
+double rl_ppo_train_policy(RlEnv *env,const RlPpoConfig *cfg,RlRng *rng,
+                           RlTrainStats *stats,RlPolicy **out_policy);
+double rl_dqn_train_policy(RlEnv *env,const RlDqnConfig *cfg,RlRng *rng,
+                           RlTrainStats *stats,RlPolicy **out_policy);
+int rl_policy_kind(const RlPolicy *p);      /* RlPolicyKind, -1 if NULL */
+int rl_policy_obs_dim(const RlPolicy *p);
+int rl_policy_n_actions(const RlPolicy *p);
+int rl_policy_hidden(const RlPolicy *p);
+/* Action for a raw (unscaled) obs. PPO: greedy=argmax logits,
+   else sample from the policy (rng required, else -1).
+   DQN: always argmax Q (greedy flag ignored -- a Q-net defines
+   no sampling distribution). Returns -1 on bad input. */
+int rl_policy_act(const RlPolicy *p,const double *obs,int greedy,RlRng *rng);
+/* PPO only: softmax action probabilities into probs_out[n_actions].
+   0 on success, -1 on wrong kind / bad input. */
+int rl_policy_action_probs(const RlPolicy *p,const double *obs,double *probs_out);
+/* DQN only: Q values into q_out[n_actions]. 0 / -1 as above. */
+int rl_policy_q_values(const RlPolicy *p,const double *obs,double *q_out);
+/* PPO only: critic value V(obs). 0 / -1 as above. */
+int rl_policy_value(const RlPolicy *p,const double *obs,double *value_out);
+/* Binary checkpoint: magic + version + kind/dims + obs_scale +
+   net weights (native byte order/doubles -- same-platform
+   format, not portable interchange; no checksum). Save returns
+   0 / -1. Load validates magic, version, kind, dims, nout
+   consistency, exact file size and finite weights/scale, and
+   returns NULL on any mismatch or I/O error. */
+int rl_policy_save(const RlPolicy *p,const char *path);
+RlPolicy *rl_policy_load(const char *path);
+void rl_policy_free(RlPolicy *p);           /* NULL-safe */
+
 /* ---------- Continuous control (Phase 3) ---------- */
 /* Continuous-action env: action vector in [-act_limit[i], act_limit[i]].
    Trainers work in normalized [-1,1] action space internally. */
