@@ -346,5 +346,99 @@ except RuntimeError as exc:
     raised = isinstance(exc.__cause__, ValueError)
 check("custom env bad obs re-raised with cause", raised)
 
+
+# --- LinTS contextual meta-labeler ---
+# exact ridge posterior vs numpy (gamma=1, informative prior)
+rng_np = np.random.default_rng(0)
+X = rng_np.standard_normal((50, 4)); X[:, 0] = 1.0
+r_obs = X @ np.array([-0.2, 0.8, -0.5, 0.4]) + rng_np.standard_normal(50)
+ts = rl.LinTS(4, gamma=1.0, lambda_=2.0, w0=[0.1, 0, 0, 0], seed=1)
+for xi, ri in zip(X, r_obs):
+    ts.update(xi, ri)
+w_ref = np.linalg.solve(2 * np.eye(4) + X.T @ X,
+                        2 * np.array([0.1, 0, 0, 0]) + X.T @ r_obs)
+check("LinTS weights = exact ridge posterior",
+      np.abs(ts.weights - w_ref).max() < 1e-10 and ts.n_updates == 50)
+check("LinTS mean_score = x'w_hat",
+      abs(ts.mean_score(X[0]) - X[0] @ w_ref) < 1e-10)
+ts.close()
+
+# threshold semantics: v=0 greedy, equality skips, override works
+ts = rl.LinTS(4, v=0.0, threshold=0.0, seed=3)
+score, take = ts.decide([1, 0, 0, 0])
+check("LinTS v=0 equality skips", score == 0.0 and take is False)
+check("LinTS threshold override",
+      ts.decide([1, 0, 0, 0], threshold=-0.1)[1] is True
+      and ts.decide([1, 0, 0, 0], threshold=0.1)[1] is False)
+check("LinTS decide does not update", ts.n_updates == 0)
+ts.close()
+for bad_kw in (dict(gamma=1.5), dict(gamma=0.0), dict(lambda_=0.0),
+               dict(sigma2=-1.0), dict(w0=[0.0, 0.0])):
+    try:
+        rl.LinTS(4, **bad_kw); raised = False
+    except ValueError:
+        raised = True
+    check(f"LinTS bad config {sorted(bad_kw)} raises", raised)
+ts = rl.LinTS(4, seed=5)
+try:
+    ts.decide([1.0, float("nan"), 0.0, 0.0]); raised = False
+except ValueError:
+    raised = True
+check("LinTS NaN context raises, no update",
+      raised and ts.n_updates == 0)
+ts.close()
+
+# seed reproducibility + reset replay
+def _seq(ts):
+    out = []
+    for t in range(20):
+        x = [1.0, 0.1 * t - 1.0, 0.5, -0.3]
+        score, take = ts.decide(x)
+        out.append(score)
+        if take:
+            ts.update(x, 0.7)
+    return out
+ts = rl.LinTS(4, seed=42); seq1 = _seq(ts)
+ts.reset(); seq2 = _seq(ts)
+ts_b = rl.LinTS(4, seed=999); seq3 = _seq(ts_b)
+check("LinTS reset replays seed sequence", seq1 == seq2)
+check("LinTS different seed differs", seq1 != seq3)
+ts.close(); ts_b.close()
+
+# NIG sigma2 posterior recovers true variance 4
+ts = rl.LinTS(1, gamma=1.0, use_nig=True, seed=6)
+rng_np = np.random.default_rng(123)
+for _ in range(2000):
+    ts.update([1.0], 0.5 + 2.0 * rng_np.standard_normal())
+print("LinTS NIG sigma2_mean=%.3f w=%.3f" % (ts.sigma2_mean, ts.weights[0]))
+check("LinTS NIG sigma2 mean ~4", 3.4 < ts.sigma2_mean < 4.7)
+check("LinTS NIG decide finite", np.isfinite(ts.decide([1.0])[0]))
+ts.close()
+
+# regret vs greedy/random, same synthetic protocol as test_lints.c
+# (numpy context stream, so numbers differ from C: ~22 / ~54 / ~828)
+def _run_meta(pol, seed, T=2000, v=1.0):
+    rng_np = np.random.default_rng(10000 + seed)
+    w_true = np.array([-0.2, 0.8, -0.5, 0.4])
+    ts = rl.LinTS(4, gamma=1.0, v=v, w0=[0.1, 0, 0, 0], seed=7000 + seed)
+    regret = 0.0
+    for _ in range(T):
+        x = np.concatenate([[1.0], rng_np.standard_normal(3)])
+        eps = rng_np.standard_normal(); coin = rng_np.random()
+        mu = float(x @ w_true)
+        take = coin < 0.5 if pol == "random" else ts.decide(x)[1]
+        regret += max(mu, 0.0) - (mu if take else 0.0)
+        if take:
+            ts.update(x, mu + eps)
+    ts.close()
+    return regret
+reg_ts = np.mean([_run_meta("ts", s) for s in range(20)])
+reg_gr = np.mean([_run_meta("greedy", s, v=0.0) for s in range(20)])
+reg_ra = np.mean([_run_meta("random", s) for s in range(20)])
+print("LinTS regret ts=%.1f greedy=%.1f random=%.1f (20 seeds)"
+      % (reg_ts, reg_gr, reg_ra))
+check("LinTS regret < greedy << random",
+      reg_ts < reg_gr < reg_ra and reg_ts < 0.25 * reg_ra)
+
 print("\n%d FAILURES" % fails if fails else "\nALL PASS")
 sys.exit(1 if fails else 0)

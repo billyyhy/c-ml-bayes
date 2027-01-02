@@ -27,7 +27,8 @@ set(LIBRL_SOURCES
   src/cenvs.c
   src/ddpg.c
   src/td3.c
-  src/sac.c)
+  src/sac.c
+  src/lints.c)
 
 # Object library so static and shared share one compile (with PIC,
 # like the Makefile objects).
@@ -76,6 +77,10 @@ if(CML_BUILD_TESTS)
   target_link_libraries(librl_test_cont PRIVATE rl)
   set_target_properties(librl_test_cont PROPERTIES OUTPUT_NAME test_cont)
   add_test(NAME librl_test_cont COMMAND librl_test_cont)
+  add_executable(librl_test_lints tests/test_lints.c)
+  target_link_libraries(librl_test_lints PRIVATE rl)
+  set_target_properties(librl_test_lints PROPERTIES OUTPUT_NAME test_lints)
+  add_test(NAME librl_test_lints COMMAND librl_test_lints)
   # Python binding test (needs NumPy; skipped if no interpreter).
   # The binding searches ../, ../build and ../../build/librl for the
   # shared library, so both standalone and top-level builds work.

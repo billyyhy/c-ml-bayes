@@ -20,6 +20,7 @@ static double rng_gamma(RlRng *r, double shape){ /* Marsaglia-Tsang */
         if(u<1.0-0.0331*x*x*x*x) return d*v;
         if(log(u)<0.5*x*x+d*(1.0-v+log(v))) return d*v; }
 }
+double rl_rng_gamma(RlRng *r, double shape){ return rng_gamma(r,shape); }
 double rl_rng_beta(RlRng *r, double a, double b){
     double x=rng_gamma(r,a), y=rng_gamma(r,b); return x/(x+y);
 }

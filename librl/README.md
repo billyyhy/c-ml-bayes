@@ -20,6 +20,9 @@ Part of the c-ml-bayes project.
   each as both a tabular env and an MDP (DP ground truth). A generic
   `RlEnv` interface (double-vector observations, discrete actions)
   is defined now so Phase 2 deep RL reuses it unchanged.
+- **LinTS meta-labeler** (`src/lints.c`): linear contextual
+  Thompson sampling for take/skip decisions on a primary signal
+  (see its section below).
 - **Tabular TD** (`src/td.c`): Q-learning, SARSA, Expected SARSA,
   SARSA(lambda) with accumulating traces; prediction via TD(0),
   n-step TD, TD(lambda). Epsilon decays linearly over training.
@@ -167,10 +170,97 @@ double eval = rl_sac_train(&env,&cfg,&rng,&st);
   bootstrapping is genuinely hard for these methods at this scale.
   The shipped damped LQR is the verified configuration.
 
+## LinTS contextual meta-labeler
+
+Linear contextual Thompson sampling (Agrawal & Goyal form) as a
+meta-labeler: a primary signal proposes a trade with context
+`x` in R^d (d configurable, 3-5 typical, e.g.
+`[1, signal strength, vol regime, ...]` -- supply the intercept as
+`x[0]=1`, standardize the rest), and LinTS decides take/skip.
+Reward model `r = x'w + eps`, `eps ~ N(0, sigma2)`, with `r` the
+realized R-multiple at exit.
+
+- **Posterior**: `w ~ N(w_hat, v^2 sigma2 B^-1)`, `w_hat = B^-1 f`
+  (exactly `N(w_hat, v^2 B^-1)` at the default `sigma2=1`;
+  `sigma2` only rescales exploration width `v`, default 1).
+  Discounted update on exit only: `B <- gamma B + x x'`,
+  `f <- gamma f + r x`. `gamma` default 0.98 = effective memory
+  ~50 *updates* (only taken trades update, so the calendar horizon
+  is longer when take rate is low). `gamma=1` is exact Bayesian
+  linear regression; `gamma<1` is a discounted pseudo-posterior
+  for drifting `w` -- it never fully concentrates, so exploration
+  never switches off (cost measured below).
+- **Informative prior**: `B0 = lambda I`, `f0 = lambda w0`, i.e.
+  `w ~ N(w0, sigma2/lambda I)`. `w0` can come from a backtest;
+  `lambda` is its strength in pseudo-observations. The prior is
+  discounted too and washes out. A wrong strong prior hurts
+  (measured below) -- `lambda` is a claim, not a free lunch.
+- **Optional Normal-Inverse-Gamma** (`use_nig`): `sigma2` unknown,
+  `sigma2 ~ InvGamma(a0,b0)` prior (defaults 2, 1; prior mean 1),
+  `w|sigma2 ~ N(w0, sigma2/lambda I)`. Maintaining
+  `q <- gamma q + r^2` and discounted count `n_eff`, the
+  pseudo-posterior is `a = a0 + n_eff/2`,
+  `b = b0 + (q - f'w_hat)/2`; each decide samples
+  `sigma2 = b/Gamma(a,1)`, then `w`. Exact conjugacy only at
+  `gamma=1`. Use it when the R-multiple noise scale is unknown or
+  drifting; fixed `sigma2` is one less moving part when known.
+- **Protocol (selective labels)**: `decide` samples `w_tilde`,
+  returns `score = x'w_tilde` and `take = score > threshold`
+  (strict; put transaction costs in `threshold`, e.g. 0.05R).
+  `decide` does not update. `update(x, r)` is called **only when a
+  taken trade exits**, with realized R. Skipped trades have no
+  observed counterfactual and must not be updated -- bandit
+  feedback; Thompson exploration is what keeps marginal contexts
+  sampled. Caveats: labels arrive delayed (concurrently open
+  trades are all decided under one posterior), the model is
+  linear in the supplied context, and this learns take/skip only,
+  not direction or sizing. `v=0` is posterior-mean greedy (with
+  `w0=0` it never takes at threshold 0 -- the cold-start deadlock).
+  The handle owns its RNG; a seed reproduces a decide sequence
+  exactly and `reset` replays it.
+
+```c
+RlLinTSConfig cfg = rl_lints_config_default(4); /* gamma .98, v 1 */
+cfg.w0 = w_backtest; cfg.lambda = 10.0; cfg.seed = 42;
+RlLinTS *ts = rl_lints_create(&cfg);
+double score; int take;
+rl_lints_decide(ts, x, 0.05, &score, &take);   /* at signal time */
+if (take) { /* ... trade exits with realized R ... */
+    rl_lints_update(ts, x, realized_R); }
+```
+
+### LinTS verification (synthetic, `tests/test_lints.c`)
+
+Context `x=[1,N(0,1)^3]`, `w*=[-0.2,0.8,-0.5,0.4]`, reward
+`x'w*+N(0,1)` if taken, expected regret vs oracle (take iff
+`x'w*>0`), 40 seeds, common random numbers across policies:
+
+- **Stationary, 2000 rounds**: LinTS (`gamma=1`) cumulative regret
+  **21.8**, posterior-mean greedy 48.6, random take/skip 831.2.
+  LinTS at the default `gamma=0.98` pays 62.3 -- discounting costs
+  regret when nothing shifts, the price of the next bullet.
+- **Regime shift** (`w*` flips sign at round 1000): post-shift
+  regret rounds 1000-2000 is **88.9** at `gamma=0.98` vs **687.6**
+  at `gamma=1` -- the concentrated posterior almost never takes
+  the newly-good contexts, so selective labels starve it.
+- **Informative prior** (first 200 rounds, `gamma=0.98`): flat
+  prior regret 15.10, `w0=w*` with `lambda=10` cuts it to 7.48,
+  but a wrong prior `w0=-w*` at the same strength raises it to
+  36.99.
+- Exact posterior arithmetic (incl. discounted `gamma=0.5` hand
+  case); prior decide take-fraction 0.501 with sampled-score
+  variance 1.007 (theory 0.5 / 1.0); NIG recovers
+  `sigma2_mean=4.049` (true 4) after 2000 updates; same-seed and
+  reset sequences bitwise identical; NaN/bad-config rejection
+  leaves state unchanged. Python binding reproduces the ridge
+  posterior vs NumPy to 1e-16 and the regret ordering
+  (21.9 / 53.9 / 828.3 over 20 seeds, NumPy context stream).
+
+
 ## Python binding
 
 `python/librl.py` (ctypes + numpy) binds the whole public API:
-bandits, MDP dynamic programming, tabular TD, the built-in envs
+bandits, the LinTS meta-labeler, MDP dynamic programming, tabular TD, the built-in envs
 (gridworld/chain tabular, CartPole/one-hot gridworld generic,
 Pendulum/LQR continuous), custom Python envs for the discrete
 trainers, PPO/DQN policy handles with checkpointing, the
@@ -192,6 +282,10 @@ V, policy = mdp.value_iteration()
 
 env = rl.TabEnv.gridworld(4, 4)
 Q, tail_return = rl.q_learning(env, episodes=30000, seed=42)
+
+ts = rl.LinTS(4, seed=42)                    # meta-labeler
+score, take = ts.decide([1.0, 0.8, -0.3, 0.1])
+if take: ts.update([1.0, 0.8, -0.3, 0.1], 1.7)  # realized R at exit
 
 stats = rl.train_ppo("cartpole", seed=200)   # eval_return 200.0
 stats = rl.train_sac("pendulum", seed=400)   # eval_return ~-154
@@ -288,8 +382,10 @@ the configs in tests/test_cont.c are the verified ones) and
 sample-inefficient by modern standards (no n-step returns,
 prioritized replay, or update-to-data ratio >1). MLP is fixed 2-hidden-layer
 ReLU; no CNN/attention encoders. Truncation at episode cap is treated
-as terminal in A2C/PPO GAE (slight bias at cap). Thompson sampling
-assumes Bernoulli rewards. No prioritized replay, dueling heads, or
+as terminal in A2C/PPO GAE (slight bias at cap). Bandit Thompson sampling assumes Bernoulli rewards; LinTS assumes
+a linear-Gaussian R-multiple model, learns only from taken trades
+(selective labels, delayed exits), and at gamma<1 is a discounted
+pseudo-posterior, not exact Bayes. No prioritized replay, dueling heads, or
 n-step DQN returns yet. RL on non-stationary real systems (e.g.
 markets) violates the MDP assumptions these methods rely on —
 research use only, no live-trading claims.

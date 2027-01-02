@@ -42,9 +42,9 @@ PICFLAGS = -fPIC
 IMPLIB =
 endif
 PYTHON ?= python3
-SRC = src/bandit.c src/mdp.c src/envs.c src/td.c src/nn.c src/dqn.c src/a2c.c src/ppo.c src/policy.c src/cenvs.c src/ddpg.c src/td3.c src/sac.c
+SRC = src/bandit.c src/mdp.c src/envs.c src/td.c src/nn.c src/dqn.c src/a2c.c src/ppo.c src/policy.c src/cenvs.c src/ddpg.c src/td3.c src/sac.c src/lints.c
 OBJ = $(SRC:.c=.o)
-all: librl.a librl.$(SHLIB_EXT) test_rl$(EXEEXT) test_deep$(EXEEXT) test_cont$(EXEEXT)
+all: librl.a librl.$(SHLIB_EXT) test_rl$(EXEEXT) test_deep$(EXEEXT) test_cont$(EXEEXT) test_lints$(EXEEXT)
 librl.a: $(OBJ)
 	ar rcs $@ $^
 src/%.o: src/%.c include/rl.h src/nn.h src/deep.h src/cont.h src/policy.h
@@ -57,7 +57,9 @@ test_deep$(EXEEXT): tests/test_deep.c librl.a
 	$(CC) $(CFLAGS) $< librl.a $(LDLIBS) -o $@
 test_cont$(EXEEXT): tests/test_cont.c librl.a
 	$(CC) $(CFLAGS) $< librl.a $(LDLIBS) -o $@
-test: test_rl$(EXEEXT) test_deep$(EXEEXT) test_cont$(EXEEXT) librl.$(SHLIB_EXT)
-	./test_rl$(EXEEXT) && ./test_deep$(EXEEXT) && ./test_cont$(EXEEXT) && $(PYTHON) tests/test_python.py
+test_lints$(EXEEXT): tests/test_lints.c librl.a
+	$(CC) $(CFLAGS) $< librl.a $(LDLIBS) -o $@
+test: test_rl$(EXEEXT) test_deep$(EXEEXT) test_cont$(EXEEXT) test_lints$(EXEEXT) librl.$(SHLIB_EXT)
+	./test_rl$(EXEEXT) && ./test_deep$(EXEEXT) && ./test_cont$(EXEEXT) && ./test_lints$(EXEEXT) && $(PYTHON) tests/test_python.py
 clean:
-	rm -f src/*.o *.dll.a librl.a librl.$(SHLIB_EXT) test_rl$(EXEEXT) test_deep$(EXEEXT) test_cont$(EXEEXT)
+	rm -f src/*.o *.dll.a librl.a librl.$(SHLIB_EXT) test_rl$(EXEEXT) test_deep$(EXEEXT) test_cont$(EXEEXT) test_lints$(EXEEXT)

@@ -5,7 +5,8 @@ directory above this file (or this directory); override with the
 LIBRL_SO environment variable.  On Windows the library directory is
 registered with os.add_dll_directory before loading.
 
-Coverage: bandits, finite-MDP dynamic programming, tabular TD,
+Coverage: bandits, linear contextual Thompson sampling
+(LinTS meta-labeler), finite-MDP dynamic programming, tabular TD,
 gridworld/chain/tabular + generic envs, and the deep trainers
 (DQN/A2C/PPO on CartPole/gridworld or a custom Python env,
 DDPG/TD3/SAC on Pendulum/LQR) with the verified C-test configs as
@@ -55,6 +56,9 @@ Quick start:
     stats = rl.train_sac("pendulum", seed=400)   # eval_return ~-150
     stats, policy = rl.train_ppo_policy(MyEnv(), seed=1)
     policy.save("policy.bin"); policy2 = rl.Policy.load("policy.bin")
+    ts = rl.LinTS(4, seed=42)          # meta-labeler, d=4 context
+    score, take = ts.decide([1.0, 0.8, -0.3, 0.1])
+    if take: ts.update([1.0, 0.8, -0.3, 0.1], 1.7)  # realized R at exit
 """
 import ctypes
 import os
@@ -219,6 +223,13 @@ class _SacConfig(ctypes.Structure):
                 ("reward_scale", _d)]
 
 
+class _LinTSConfig(ctypes.Structure):
+    _fields_ = [("d", _i), ("gamma", _d), ("v", _d), ("lambda_", _d),
+                ("w0", _dp), ("sigma2", _d), ("use_nig", _i),
+                ("nig_a0", _d), ("nig_b0", _d),
+                ("seed", ctypes.c_uint64)]
+
+
 # Every function in rl.h gets argtypes + restype: an undeclared
 # pointer/handle return or argument is truncated to int by ctypes
 # (the libml segfault lesson), so none may be left implicit.
@@ -233,6 +244,7 @@ _SIGS = {
     "rl_rng_uniform": (_d, [_RP]),
     "rl_rng_normal": (_d, [_RP]),
     "rl_rng_beta": (_d, [_RP, _d, _d]),
+    "rl_rng_gamma": (_d, [_RP, _d]),
     "rl_rng_int": (_i, [_RP, _i]),
     "rl_bandit_init": (_i, [_BP, _i, _i, _d]),
     "rl_bandit_free": (None, [_BP]),
@@ -301,6 +313,19 @@ _SIGS = {
     "rl_policy_save": (_i, [_vp, ctypes.c_char_p]),
     "rl_policy_load": (_vp, [ctypes.c_char_p]),
     "rl_policy_free": (None, [_vp]),
+    "rl_lints_config_default": (_LinTSConfig, [_i]),
+    "rl_lints_create": (_vp, [ctypes.POINTER(_LinTSConfig)]),
+    "rl_lints_free": (None, [_vp]),
+    "rl_lints_decide": (_i, [_vp, _dp, _d, _dp, _ip]),
+    "rl_lints_update": (_i, [_vp, _dp, _d]),
+    "rl_lints_reset": (_i, [_vp]),
+    "rl_lints_reseed": (_i, [_vp, ctypes.c_uint64]),
+    "rl_lints_mean_score": (_i, [_vp, _dp, _dp]),
+    "rl_lints_weights": (_i, [_vp, _dp]),
+    "rl_lints_sigma2_mean": (_i, [_vp, _dp]),
+    "rl_lints_dim": (_i, [_vp]),
+    "rl_lints_n_updates": (_l, [_vp]),
+    "rl_lints_effective_n": (_d, [_vp]),
 }
 for _name, (_restype, _argtypes) in _SIGS.items():
     _fn = getattr(_lib, _name)
@@ -343,6 +368,10 @@ class Rng:
 
     def beta(self, a, b):
         return _lib.rl_rng_beta(ctypes.byref(self._s), float(a), float(b))
+
+    def gamma(self, shape):
+        """Gamma(shape, scale=1)."""
+        return _lib.rl_rng_gamma(ctypes.byref(self._s), float(shape))
 
     def randint(self, n):
         """Uniform int in [0, n)."""
@@ -419,6 +448,137 @@ class Bandit:
         if not self._closed:
             _lib.rl_bandit_free(ctypes.byref(self._b))
             self._closed = True
+
+    def __del__(self):
+        if hasattr(self, "_closed"):
+            self.close()
+
+
+
+# ---------------- LinTS contextual meta-labeler ----------------
+class LinTS:
+    """Linear contextual Thompson sampling meta-labeler.
+
+    Context x in R^d (3-5 typical, e.g. [1, signal, vol regime]);
+    reward model r = x'w + eps, r an R-multiple.  Posterior
+    w ~ N(w_hat, v^2 sigma2 B^-1) with discounted precision update
+    B <- gamma B + x x', f <- gamma f + r x on update only.
+    Informative prior: w0 (prior mean, e.g. from a backtest) with
+    precision scale lambda_ (pseudo-observations).  gamma defaults
+    to 0.98 (effective memory ~50 updates; gamma=1 is exact Bayes
+    but cannot adapt to regime shift).  use_nig=True samples
+    sigma2 from its Normal-Inverse-Gamma posterior instead of the
+    fixed sigma2 (see rl.h).  The handle owns its RNG: seed fully
+    reproduces a decide sequence, reset() replays it.
+
+    Protocol: score, take = decide(x) at signal time (take iff
+    sampled score > threshold); call update(x, r) ONLY when a taken
+    trade exits, with realized R -- skipped trades are unobserved
+    (selective labels), never update on them."""
+
+    def __init__(self, d, gamma=0.98, v=1.0, lambda_=1.0, w0=None,
+                 sigma2=1.0, use_nig=False, nig_a0=2.0, nig_b0=1.0,
+                 threshold=0.0, seed=0):
+        self.d = int(d)
+        self.threshold = float(threshold)
+        cfg = _lib.rl_lints_config_default(self.d)
+        cfg.gamma, cfg.v, cfg.lambda_ = float(gamma), float(v), float(lambda_)
+        w0_arr = None
+        if w0 is not None:
+            w0_arr = _arr(w0)
+            if w0_arr.size != self.d:
+                raise ValueError(f"w0 must have {self.d} entries")
+            cfg.w0 = _ptr(w0_arr)
+        cfg.sigma2 = float(sigma2)
+        cfg.use_nig = int(bool(use_nig))
+        cfg.nig_a0, cfg.nig_b0 = float(nig_a0), float(nig_b0)
+        cfg.seed = int(seed) & (2**64 - 1)
+        handle = _lib.rl_lints_create(ctypes.byref(cfg))
+        if not handle:
+            raise ValueError(
+                "rl_lints_create failed (d in 1..128, gamma in (0,1], "
+                "v >= 0, lambda_/sigma2 > 0, finite w0 required)")
+        self._h = handle
+        self._closed = False
+
+    def _ctx(self, x):
+        x = _arr(x)
+        if x.size != self.d:
+            raise ValueError(f"context must have {self.d} entries")
+        return x
+
+    def decide(self, x, threshold=None):
+        """Sample w_tilde; return (score=x'w_tilde, take) with
+        take = score > threshold (default: constructor threshold).
+        Does not update the posterior."""
+        x = self._ctx(x)
+        score, take = _d(), _i()
+        _check(_lib.rl_lints_decide(
+            self._h, _ptr(x),
+            self.threshold if threshold is None else float(threshold),
+            ctypes.byref(score), ctypes.byref(take)), "rl_lints_decide")
+        return score.value, bool(take.value)
+
+    def update(self, x, reward):
+        """Discounted posterior update with realized R (exit only)."""
+        x = self._ctx(x)
+        _check(_lib.rl_lints_update(self._h, _ptr(x), float(reward)),
+               "rl_lints_update")
+
+    def reset(self, seed=None):
+        """Back to the prior; RNG re-seeded to the creation seed
+        (or to `seed` if given, for this reset only)."""
+        _check(_lib.rl_lints_reset(self._h), "rl_lints_reset")
+        if seed is not None:
+            self.reseed(seed)
+
+    def reseed(self, seed):
+        _check(_lib.rl_lints_reseed(self._h, int(seed) & (2**64 - 1)),
+               "rl_lints_reseed")
+
+    def mean_score(self, x):
+        """Posterior-mean score x'w_hat (deterministic, no RNG)."""
+        x = self._ctx(x)
+        out = _d()
+        _check(_lib.rl_lints_mean_score(self._h, _ptr(x),
+                                        ctypes.byref(out)),
+               "rl_lints_mean_score")
+        return out.value
+
+    @property
+    def weights(self):
+        """Posterior mean w_hat, shape (d,)."""
+        w = np.zeros(self.d)
+        _check(_lib.rl_lints_weights(self._h, _ptr(w)), "rl_lints_weights")
+        return w
+
+    @property
+    def sigma2_mean(self):
+        """Fixed sigma2, or NIG posterior mean b/(a-1)."""
+        out = _d()
+        _check(_lib.rl_lints_sigma2_mean(self._h, ctypes.byref(out)),
+               "rl_lints_sigma2_mean")
+        return out.value
+
+    @property
+    def n_updates(self):
+        return _lib.rl_lints_n_updates(self._h)
+
+    @property
+    def effective_n(self):
+        """Discounted update count (<= 1/(1-gamma) asymptotically)."""
+        return _lib.rl_lints_effective_n(self._h)
+
+    def close(self):
+        if not self._closed:
+            _lib.rl_lints_free(self._h)
+            self._closed = True
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
 
     def __del__(self):
         if hasattr(self, "_closed"):

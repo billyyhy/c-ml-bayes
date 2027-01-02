@@ -11,6 +11,7 @@ void rl_rng_seed(RlRng *r, uint64_t seed);
 double rl_rng_uniform(RlRng *r);          /* [0,1) */
 double rl_rng_normal(RlRng *r);           /* standard normal */
 double rl_rng_beta(RlRng *r, double a, double b);
+double rl_rng_gamma(RlRng *r, double shape); /* Gamma(shape, scale=1) */
 int rl_rng_int(RlRng *r, int n);          /* [0,n) */
 
 /* ---------- Multi-armed bandits ---------- */
@@ -262,6 +263,94 @@ typedef struct {
     const double *obs_scale; double reward_scale;
 } RlSacConfig;
 double rl_sac_train(RlCEnv *env,const RlSacConfig *cfg,RlRng *rng,RlTrainStats *stats);
+
+/* ---------- Linear contextual Thompson sampling (meta-labeler) ----------
+   One binary decision per context x in R^d (d configurable, 3-5
+   typical: e.g. [1, signal strength, vol regime, ...] -- the caller
+   supplies the intercept as x[0]=1 if one is wanted).  Reward model
+   r = x'w + eps, eps ~ N(0, sigma2), r an R-multiple (realized
+   profit in units of initial risk) for the meta-labeler use: a
+   primary signal proposes a trade, this decides take/skip.
+
+   Posterior (Agrawal & Goyal LinTS form, with discounting):
+     w ~ N(w_hat, v^2 sigma2 B^{-1}),   w_hat = B^{-1} f
+     B <- gamma B + x x',   f <- gamma f + r x     (on update only)
+   With sigma2=1 this is exactly N(w_hat, v^2 B^{-1}); sigma2 only
+   rescales the exploration width v.  Prior: B0 = lambda I,
+   f0 = lambda w0, i.e. w ~ N(w0, sigma2/lambda I) -- an informative
+   prior (w0 from a backtest, lambda its strength in pseudo-
+   observations).  gamma in (0,1] discounts old evidence (default
+   0.98, effective memory ~1/(1-gamma)=50 updates; the prior is
+   discounted too and washes out).  gamma=1 is exact Bayesian linear
+   regression under the model; gamma<1 is a discounted pseudo-
+   posterior for non-stationary w -- it never fully concentrates,
+   so exploration (and its regret cost) never switches off.
+
+   Optional Normal-Inverse-Gamma mode (use_nig): sigma2 unknown,
+   sigma2 ~ InvGamma(a0,b0) a priori (defaults a0=2,b0=1, prior mean
+   1), w|sigma2 ~ N(w0, sigma2/lambda I).  With q maintained as
+   q <- gamma q + r^2 (q0 = lambda||w0||^2) and n_eff <- gamma n_eff+1,
+   the (pseudo-)posterior is a = a0 + n_eff/2,
+   b = b0 + (q - f'w_hat)/2, sigma2|data ~ InvGamma(a,b); each
+   decide samples sigma2 = b/Gamma(a,1) first, then w.  Exact
+   conjugacy only at gamma=1; gamma<1 is the discounted analogue.
+   Use it when the R-multiple noise scale is unknown or drifting;
+   fixed sigma2 is one less moving part when it is known.
+
+   Protocol / selective labels: rl_lints_decide samples
+   w_tilde from the posterior, returns score = x'w_tilde and
+   take = (score > threshold) (strict: equality skips; threshold
+   can carry transaction costs, e.g. 0.05R).  Decide does NOT
+   update the posterior.  Call rl_lints_update(x, r) only when a
+   taken trade exits, with its realized R; skipped trades produce
+   no reward observation and must not be updated (their counter-
+   factual R is unobserved -- this is bandit feedback, and the
+   Thompson exploration is what keeps marginal contexts sampled).
+   Contexts/rewards are expected O(1) (standardize x); non-finite
+   or |.|>1e100 inputs are rejected with -1 and no state change.
+   v=0 is pure posterior-mean greedy (no RNG consumed; with w0=0 it
+   never takes at threshold 0 -- the cold-start deadlock Thompson
+   sampling exists to avoid).  The handle owns its RNG (seeded at
+   create), so a seed fully reproduces a decide sequence. */
+typedef struct RlLinTS RlLinTS;
+typedef struct {
+    int d;                /* context dim, 1..128 */
+    double gamma;         /* discount, (0,1]; default 0.98 */
+    double v;             /* exploration scale >= 0; default 1 */
+    double lambda;        /* prior precision scale > 0; default 1 */
+    const double *w0;     /* prior mean [d], copied; NULL => zeros */
+    double sigma2;        /* fixed noise variance > 0; default 1 */
+    int use_nig;          /* 1 => sample sigma2 (NIG), ignore sigma2 */
+    double nig_a0, nig_b0;/* InvGamma prior shape/scale > 0; 2, 1 */
+    uint64_t seed;        /* RNG seed; 0 => fixed default stream */
+} RlLinTSConfig;
+/* Defaults above for dimension d; override fields, then create.
+   (A zero-initialized config is invalid: gamma/lambda/sigma2 must
+   be positive -- start from this helper.) */
+RlLinTSConfig rl_lints_config_default(int d);
+RlLinTS *rl_lints_create(const RlLinTSConfig *cfg); /* NULL on bad cfg */
+void rl_lints_free(RlLinTS *ts);                    /* NULL-safe */
+/* Sample w_tilde, score = x'w_tilde, take = score > threshold.
+   score_out / take_out may be NULL.  0 on success, -1 on bad input.
+   Does not update the posterior. */
+int rl_lints_decide(RlLinTS *ts,const double *x,double threshold,
+                    double *score_out,int *take_out);
+/* Discounted posterior update with realized reward r (exit only). */
+int rl_lints_update(RlLinTS *ts,const double *x,double reward);
+/* Back to the prior, RNG re-seeded to the creation seed (so the
+   decide sequence replays exactly).  0 / -1. */
+int rl_lints_reset(RlLinTS *ts);
+/* Re-seed the RNG only (posterior untouched; reset still returns
+   to the creation seed).  0 / -1. */
+int rl_lints_reseed(RlLinTS *ts,uint64_t seed);
+/* Posterior-mean score x'w_hat, deterministic, no RNG consumed. */
+int rl_lints_mean_score(const RlLinTS *ts,const double *x,double *out);
+int rl_lints_weights(const RlLinTS *ts,double *w_out); /* w_hat [d] */
+/* Fixed sigma2, or NIG posterior mean b/(a-1) (+inf while a<=1). */
+int rl_lints_sigma2_mean(const RlLinTS *ts,double *out);
+int rl_lints_dim(const RlLinTS *ts);            /* -1 if NULL */
+long rl_lints_n_updates(const RlLinTS *ts);     /* -1 if NULL */
+double rl_lints_effective_n(const RlLinTS *ts); /* discounted count */
 
 #ifdef __cplusplus
 }
